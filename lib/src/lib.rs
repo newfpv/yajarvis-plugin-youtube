@@ -66,6 +66,32 @@ enum Phase {
     Paused,
 }
 
+struct ShortsSearch {
+    query: String,
+    cursor: String,
+    seen_tracks: HashSet<String>,
+    seen_cursors: HashSet<String>,
+}
+
+impl ShortsSearch {
+    fn add_page(&mut self, page: &Value, queue: &mut VecDeque<Track>) {
+        self.seen_cursors.insert(std::mem::take(&mut self.cursor));
+        let next = page["continuation"].as_str().unwrap_or_default();
+        if next.len() <= 8192 && !self.seen_cursors.contains(next) {
+            self.cursor = next.to_owned();
+        }
+        for item in page["items"].as_array().into_iter().flatten() {
+            if item["is_short"] == true
+                && let Ok(track) = serde_json::from_value::<Track>(item.clone())
+                && valid_id(&track.id)
+                && self.seen_tracks.insert(track.id.clone())
+            {
+                queue.push_back(track);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     phase: Phase,
@@ -84,6 +110,7 @@ struct State {
     repeat: bool,
     repeat_all: bool,
     playlist: bool,
+    shorts: Option<ShortsSearch>,
     paused_seek: bool,
     played: VecDeque<Track>,
     error: String,
@@ -245,6 +272,7 @@ pub struct Youtube {
     state: Mutex<State>,
     ready: OnceCell<()>,
     request: AsyncMutex<()>,
+    shorts_refill: AsyncMutex<()>,
     library_cache: AsyncMutex<LibraryCache>,
     save_lock: Arc<AsyncMutex<()>>,
     wake: Notify,
@@ -267,6 +295,7 @@ impl Youtube {
             state: Mutex::default(),
             ready: OnceCell::default(),
             request: AsyncMutex::default(),
+            shorts_refill: AsyncMutex::default(),
             library_cache: AsyncMutex::default(),
             save_lock: Arc::new(AsyncMutex::default()),
             wake: Notify::new(),
@@ -871,6 +900,14 @@ impl Youtube {
                                 service.ensure_liked_loaded().await;
                             });
                         }
+                        if self.state.lock().unwrap().shorts.is_some() {
+                            let service = self.clone();
+                            tokio::spawn(async move {
+                                if let Err(err) = service.refill_shorts(generation, 2).await {
+                                    log::debug!("YouTube: не удалось подгрузить Shorts: {err}");
+                                }
+                            });
+                        }
                         if needs_related {
                             let service = self.clone();
                             let seed = track.id.clone();
@@ -962,6 +999,9 @@ impl Youtube {
                 pending.push_front(track);
                 continue;
             }
+            if let Err(err) = self.refill_shorts(generation, 0).await {
+                log::warn!("YouTube: не удалось подгрузить Shorts: {err}");
+            }
             let radio = self.radio().await;
             let (next, related_end, candidates) = {
                 let mut state = self.state.lock().unwrap();
@@ -1027,6 +1067,43 @@ impl Youtube {
         if let Some(id) = finished_selection {
             self.event("music.related_end", id.into()).await;
         }
+    }
+
+    async fn refill_shorts(&self, generation: u64, threshold: usize) -> Result<(), String> {
+        let pending = |state: &State| {
+            state.generation == generation && state.queue.len() <= threshold
+                && state.shorts.as_ref().is_some_and(|search| !search.cursor.is_empty())
+        };
+        if !pending(&self.state.lock().unwrap()) {
+            return Ok(());
+        }
+        let _refill = self.shorts_refill.lock().await;
+        for _ in 0..3 {
+            let args = {
+                let state = self.state.lock().unwrap();
+                if !pending(&state) {
+                    return Ok(());
+                }
+                let search = state.shorts.as_ref().unwrap();
+                json!({"query": search.query, "type": "shorts", "continuation": search.cursor})
+            };
+            let page = tokio::time::timeout(Duration::from_secs(5), self.search_op(&args))
+                .await.map_err(|_| "YouTube долго загружает следующие Shorts")??;
+            let mut state = self.state.lock().unwrap();
+            if state.generation != generation {
+                return Ok(());
+            }
+            let State { shorts, queue, .. } = &mut *state;
+            let Some(search) = shorts else { return Ok(()) };
+            search.seen_tracks.extend(queue.iter().map(|track| track.id.clone()));
+            let before = queue.len();
+            search.add_page(&page, queue);
+            if queue.len() > before {
+                self.wake.notify_one();
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 
     async fn fill_related(&self, generation: u64, seed: String) {
@@ -1106,6 +1183,19 @@ impl Youtube {
                 (tracks, 0.0)
             }
             "play_id" => {
+                if let Some(shorts) = args["shorts"].as_array() {
+                    let mut seen = HashSet::new();
+                    let tracks = shorts.iter().filter_map(|item| {
+                        let track: Track = serde_json::from_value(item.clone()).ok()?;
+                        (valid_id(&track.id) && seen.insert(track.id.clone())).then_some(track)
+                    }).take(100).collect();
+                    let query = text(&args["query"]);
+                    let cursor = text(&args["continuation"]);
+                    let search = (!query.is_empty() && query.len() <= 2048 && !cursor.is_empty() && cursor.len() <= 8192)
+                        .then(|| ShortsSearch { query, cursor, seen_tracks: seen, seen_cursors: HashSet::new() });
+                    let (started, _) = self.play_track_list(lock, tracks, 0, false, false, search).await?;
+                    return Ok(json!(started));
+                }
                 let id = text(&args["id"]);
                 let id = video_id(&id)
                     .or_else(|| valid_id(&id).then_some(id))
@@ -1139,6 +1229,8 @@ impl Youtube {
                 (vec![track], 0.0)
             }
             "next" => {
+                let generation = self.state.lock().unwrap().generation;
+                self.refill_shorts(generation, 0).await?;
                 let radio = self.radio().await;
                 let (queued, seed, radio) = {
                     let mut state = self.state.lock().unwrap();
@@ -1190,6 +1282,7 @@ impl Youtube {
             if state.generation == generation {
                 state.played.clear();
                 state.playlist = false;
+                state.shorts = None;
                 state.repeat_all = false;
                 state.queue.clear();
                 state.related.clear();
@@ -1340,6 +1433,7 @@ impl Youtube {
                     state.queue.clear();
                     state.played.clear();
                     state.playlist = false;
+                    state.shorts = None;
                     state.repeat_all = false;
                     state.related.clear();
                 }
@@ -1405,6 +1499,7 @@ impl Youtube {
                     state.played.clear();
                     state.queue.clear();
                     state.playlist = false;
+                    state.shorts = None;
                     state.repeat_all = false;
                     state.related = rest;
                 }
@@ -1770,7 +1865,7 @@ impl Youtube {
         let index = args["index"].as_u64().unwrap_or(0) as usize;
         let shuffle = args["shuffle"] == true;
         let queue = args["queue"] == true;
-        let (started, count) = self.play_track_list(lock, tracks, index, shuffle, queue).await?;
+        let (started, count) = self.play_track_list(lock, tracks, index, shuffle, queue, None).await?;
         Ok(json!({"track": started, "count": count}))
     }
 
@@ -1801,7 +1896,7 @@ impl Youtube {
                     .unwrap_or_default()
             };
             let (started, count) = self
-                .play_track_list(lock, tracks, index, shuffle, queue)
+                .play_track_list(lock, tracks, index, shuffle, queue, None)
                 .await?;
             return Ok(json!({"track": started, "count": count, "playlist": title}));
         }
@@ -1836,7 +1931,7 @@ impl Youtube {
                     && !tracks.is_empty()
                 {
                     let (started, count) = self
-                        .play_track_list(lock, tracks, index, shuffle, queue)
+                        .play_track_list(lock, tracks, index, shuffle, queue, None)
                         .await?;
                     return Ok(json!({
                         "track": started,
@@ -1853,7 +1948,7 @@ impl Youtube {
                     && !tracks.is_empty()
                 {
                     let (started, count) = self
-                        .play_track_list(lock, tracks, index, shuffle, queue)
+                        .play_track_list(lock, tracks, index, shuffle, queue, None)
                         .await?;
                     return Ok(json!({
                         "track": started,
@@ -1869,7 +1964,7 @@ impl Youtube {
             return Err("Плейлист не найден на YouTube".into());
         }
         let (started, count) = self
-            .play_track_list(lock, tracks, index, shuffle, queue)
+            .play_track_list(lock, tracks, index, shuffle, queue, None)
             .await?;
         Ok(json!({"track": started, "count": count, "playlist": ""}))
     }
@@ -1881,6 +1976,7 @@ impl Youtube {
         start_index: usize,
         shuffle: bool,
         enqueue_only: bool,
+        shorts: Option<ShortsSearch>,
     ) -> Result<(Track, usize), String> {
         if tracks.is_empty() {
             return Err("В списке нет доступных треков".into());
@@ -1917,6 +2013,7 @@ impl Youtube {
                 state.personal = false;
                 state.related.clear();
                 state.playlist = true;
+                state.shorts = shorts;
                 state.played = played;
                 state.queue = tracks.into();
             }
@@ -2328,6 +2425,74 @@ fn describe(track: &Track) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shorts_continuation_deduplicates_results_and_stops_on_a_cursor_cycle() {
+        let mut search = ShortsSearch {
+            query: "Иван Золо".into(),
+            cursor: "page-2".into(),
+            seen_tracks: HashSet::from(["first_short".into()]),
+            seen_cursors: HashSet::new(),
+        };
+        let mut queue = VecDeque::new();
+        search.add_page(&json!({"continuation": "page-3", "items": [
+            {"ID": "first_short", "is_short": true},
+            {"ID": "other_short", "is_short": true},
+            {"ID": "valid_video"}
+        ]}), &mut queue);
+        assert_eq!(search.cursor, "page-3");
+        assert_eq!(queue.pop_front().unwrap().id, "other_short");
+        assert!(queue.is_empty());
+        search.add_page(&json!({"continuation": "page-2", "items": [
+            {"ID": "other_short", "is_short": true}
+        ]}), &mut queue);
+        assert!(search.cursor.is_empty());
+        assert!(queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn shorts_selection_has_a_finite_queue_even_with_radio_enabled() {
+        let resolving = Arc::new(Notify::new());
+        let host = Host::new(
+            Arc::new({
+                let resolving = resolving.clone();
+                move |method, _| {
+                    let resolving = resolving.clone();
+                    Box::pin(async move {
+                        if method == "network" {
+                            resolving.notify_one();
+                            std::future::pending::<()>().await;
+                        }
+                        Ok(json!({}))
+                    })
+                }
+            }),
+            std::env::temp_dir().join("jarvis-yt-shorts-queue-test"),
+        );
+        let yt = Arc::new(Youtube::new(host));
+        let playback = tokio::spawn({
+            let yt = yt.clone();
+            async move {
+                yt.command("play_id", &json!({"shorts": [
+                    {"ID": "first_short"},
+                    {"ID": "other_short"},
+                    {"ID": "other_short"},
+                    {"ID": "invalid"},
+                ]})).await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), resolving.notified()).await.unwrap();
+        {
+            let mut state = yt.state.lock().unwrap();
+            assert!(state.playlist);
+            assert_eq!(state.track.id, "first_short");
+            assert_eq!(state.advance_queue().unwrap().id, "other_short");
+            assert!(state.advance_queue().is_none());
+        }
+        assert_eq!(yt.command("next", &Value::Null).await.unwrap_err(), "В очереди ничего нет");
+        yt.stop().await;
+        assert!(playback.await.unwrap().is_err());
+    }
 
     #[test]
     fn a_core_without_paging_gets_the_whole_list() {
