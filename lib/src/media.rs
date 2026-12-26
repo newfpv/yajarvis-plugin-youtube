@@ -20,6 +20,7 @@ const SAMPLE_RATE: usize = 48_000;
 const CHANNELS: usize = 2;
 const MAX_FRAME_SAMPLES: usize = 5760;
 const BYTES_PER_SEC: f64 = (SAMPLE_RATE * CHANNELS * 2) as f64;
+pub(crate) const OUTPUT_TIMEOUT: &str = "ALSA не принимает звук";
 
 struct Input {
     rx: tokio::sync::mpsc::Receiver<io::Result<Vec<u8>>>,
@@ -384,7 +385,7 @@ impl Drop for Aplay {
 async fn write_audio(stdin: &mut tokio::process::ChildStdin, data: &[u8]) -> io::Result<()> {
     tokio::time::timeout(Duration::from_secs(3), stdin.write_all(data))
         .await
-        .map_err(|_| io::Error::other("ALSA не принимает звук"))?
+        .map_err(|_| io::Error::other(OUTPUT_TIMEOUT))?
 }
 
 /// На Станции Мини 1 нет aplay: ядро ставит рядом с собой помощник mini1-pcm (моно S16_LE на stdin).

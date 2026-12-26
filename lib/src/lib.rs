@@ -909,6 +909,9 @@ impl Youtube {
                         if repeat_source.client != "ANDROID_VR" && last.contains("(403") {
                             self.remote.invalidate_player_cache();
                         }
+                        if last == media::OUTPUT_TIMEOUT {
+                            stream = Some(repeat_source);
+                        }
                         force_tv = next_force_tv;
                         keep_playing = true;
                         pending.push_front(track.clone());
@@ -2799,6 +2802,18 @@ mod tests {
     }
 
     #[test]
+    fn retries_stalled_output_once_without_changing_client() {
+        assert_eq!(
+            should_retry_playback(false, false, false, 0, "ANDROID_VR", media::OUTPUT_TIMEOUT),
+            (true, false)
+        );
+        assert_eq!(
+            should_retry_playback(true, true, true, 1, "TVHTML5", media::OUTPUT_TIMEOUT),
+            (false, true)
+        );
+    }
+
+    #[test]
     fn retries_403_via_tvhtml5_without_infinite_loop() {
         // Byte-0 403 on ANDROID_VR must switch to TVHTML5 immediately.
         assert_eq!(
@@ -2834,6 +2849,9 @@ fn should_retry_playback(
     client: &str,
     err: &str,
 ) -> (bool, bool) {
+    if err == media::OUTPUT_TIMEOUT {
+        return (retries == 0, force_tv);
+    }
     let is_403 = err.contains("(403") || err.contains("403 Forbidden");
     let transient = is_403 || err.contains("оборвалось");
     if retries >= 3 || !transient {
