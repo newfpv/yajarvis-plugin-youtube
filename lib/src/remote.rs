@@ -115,6 +115,8 @@ pub struct SearchItem {
     pub description: String,
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_short: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_explicit: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1691,6 +1693,16 @@ fn parse_ytm_meta_runs(v: &Value) -> (String, String, String) {
     (author, duration, views)
 }
 
+fn ytm_is_explicit(item: &Value) -> bool {
+    find(item, "musicExplicitBadgeRenderer", 0).is_some()
+        || item["badges"].as_array().is_some_and(|badges| {
+            badges.iter().any(|badge| {
+                badge["musicInlineBadgeRenderer"]["icon"]["iconType"]
+                    .as_str() == Some("MUSIC_EXPLICIT_BADGE")
+            })
+        })
+}
+
 fn ytm_card_item(item: &Value, filter_shorts: bool) -> Option<SearchItem> {
     let is_short = shorts_metadata(item, 0);
     if filter_shorts && is_short {
@@ -1725,6 +1737,7 @@ fn ytm_card_item(item: &Value, filter_shorts: bool) -> Option<SearchItem> {
         thumb,
         description: String::new(),
         is_short,
+        is_explicit: ytm_is_explicit(item),
     })
 }
 
@@ -1786,6 +1799,7 @@ fn ytm_list_item(
             thumb,
             description: String::new(),
             is_short,
+            is_explicit: ytm_is_explicit(item),
         });
     }
     if allow_playlist {
@@ -2298,6 +2312,7 @@ fn parse_shorts_lockup(shorts: &Value) -> Option<SearchItem> {
         thumb,
         description: String::new(),
         is_short: true,
+        is_explicit: false,
     })
 }
 
@@ -2377,6 +2392,7 @@ pub(crate) fn parse_search_items(
                             thumb,
                             description: String::new(),
                             is_short: true,
+                            is_explicit: false,
                         });
                     }
                 }
@@ -2437,6 +2453,7 @@ pub(crate) fn parse_search_items(
                                 thumb,
                                 description: extract_video_description(video),
                                 is_short,
+                                is_explicit: false,
                             });
                         }
                     }
@@ -3271,6 +3288,21 @@ fn ad_wait(data: &Value) -> Duration {
 mod tests {
     use super::*;
     use reqwest::header::{AUTHORIZATION, COOKIE, HeaderMap, HeaderName, HeaderValue};
+
+    #[test]
+    fn recognizes_youtube_music_explicit_badges() {
+        let item = serde_json::json!({
+            "badges": [{"musicInlineBadgeRenderer": {
+                "icon": {"iconType": "MUSIC_EXPLICIT_BADGE"}
+            }}]
+        });
+        assert!(ytm_is_explicit(&item));
+        assert!(ytm_is_explicit(&serde_json::json!({"musicExplicitBadgeRenderer": {}})));
+        assert!(!ytm_is_explicit(&serde_json::json!({
+            "badges": [{"musicInlineBadgeRenderer": {"icon": {"iconType": "OTHER"}}}]
+        })));
+        assert!(!ytm_is_explicit(&serde_json::json!({})));
+    }
 
     #[test]
     fn strip_bearer_removes_oauth_and_keeps_cookies() {
@@ -4258,6 +4290,42 @@ mod tests {
             assert!(page.chips.is_empty());
         }
         assert!(parse_song_page(&json!({"contents":{"videoRenderer":{}}})).items.is_empty());
+    }
+
+    #[tokio::test]
+    async fn selects_explicit_replacement_from_youtube_music_metadata() {
+        let row = |id, badges| json!({"musicResponsiveListItemRenderer": {
+            "playlistItemData": {"videoId": id},
+            "overlay": {"watchEndpoint": {"videoId": id,
+                "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {
+                    "musicVideoType": "MUSIC_VIDEO_TYPE_ATV"
+                }}
+            }},
+            "flexColumns": [
+                {"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"WAP (feat. Megan Thee Stallion)"}]}}},
+                {"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Cardi B • 3:08"}]}}}
+            ],
+            "badges": badges
+        }});
+        let data = json!({"contents":{"musicShelfRenderer":{"contents":[
+            row("Y3SKjM_2M5k", json!([])),
+            row("-tmSSWl-ZoA", json!([{"musicInlineBadgeRenderer":{
+                "icon":{"iconType":"MUSIC_EXPLICIT_BADGE"}
+            }}]))
+        ]}}});
+        let page = parse_song_page(&data);
+        assert_eq!(page.items.len(), 2);
+        let clean = &page.items[0];
+        let track = Track { id: clean.id.clone(), title: clean.title.clone(), author: clean.author.clone() };
+        let dir = std::env::temp_dir().join(format!(
+            "jarvis-yt-replacement-{}",
+            hex::encode(jarvis_home_common::random::<8>().unwrap())
+        ));
+        let marks = crate::uncensored::Uncensored::new(&dir);
+        marks.set_mark(&track.id, true, "").await.unwrap();
+        let replacement = marks.find(&track, 188.0, async |_| Ok(page)).await;
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(replacement.unwrap().id, "-tmSSWl-ZoA");
     }
 
     #[tokio::test]

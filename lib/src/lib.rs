@@ -2,6 +2,7 @@ mod account;
 mod media;
 mod player_script;
 mod remote;
+mod uncensored;
 pub mod sponsorblock;
 
 use account::{Account, COOKIES};
@@ -99,6 +100,7 @@ struct State {
     track: Track,
     pos: f64,
     stream: Option<Stream>,
+    replacement_for: Option<String>,
     queue: VecDeque<Track>,
     related: VecDeque<Track>,
     history: BTreeMap<String, Saved>,
@@ -268,6 +270,7 @@ pub struct Youtube {
     host: Arc<Host>,
     account: Arc<Account>,
     remote: Arc<Remote>,
+    uncensored: uncensored::Uncensored,
     sponsorblock: Arc<sponsorblock::SponsorBlock>,
     state: Mutex<State>,
     ready: OnceCell<()>,
@@ -279,6 +282,7 @@ pub struct Youtube {
     closed: AtomicBool,
     gain: AtomicU32,
     music_first: AtomicBool,
+    uncensored_enabled: AtomicBool,
 }
 
 impl Youtube {
@@ -286,6 +290,7 @@ impl Youtube {
         let host = Arc::new(host);
         Self {
             remote: Arc::new(Remote::new(host.clone())),
+            uncensored: uncensored::Uncensored::new(&host.data),
             account: Arc::new(Account::new(host.clone())),
             sponsorblock: Arc::new(sponsorblock::SponsorBlock::new(
                 host.clone(),
@@ -302,12 +307,14 @@ impl Youtube {
             closed: AtomicBool::new(false),
             gain: AtomicU32::new(0.475f32.to_bits()),
             music_first: AtomicBool::new(false),
+            uncensored_enabled: AtomicBool::new(false),
         }
     }
 
     pub fn configure(&self, settings: &serde_json::Map<String, Value>) {
         self.sponsorblock.configure(settings);
         self.music_first.store(settings.get("music_first").and_then(Value::as_bool).unwrap_or(false), Ordering::Release);
+        self.uncensored_enabled.store(settings.get("uncensored_enabled").and_then(Value::as_bool).unwrap_or(false), Ordering::Release);
     }
 
     async fn init(&self) -> Result<(), String> {
@@ -646,7 +653,7 @@ impl Youtube {
         (!needs_title(&out) || !out.author.is_empty()).then_some(out)
     }
 
-    async fn resolve(&self, track: Track, prefer_tv: bool) -> Result<(Track, Stream), String> {
+    async fn resolve(&self, track: Track, prefer_tv: bool) -> Result<(Track, Stream, Option<(Track, Stream)>), String> {
         let auth = match self.account.headers(false).await {
             Ok(headers) => headers,
             Err(error) => {
@@ -655,7 +662,7 @@ impl Youtube {
             }
         };
         let (mut info, stream) = if !auth.is_empty() {
-            match self.remote.resolve(&track.id, auth, true).await {
+            match self.remote.resolve(&track.id, auth.clone(), true).await {
                 Ok(value) => value,
                 Err(error) => {
                     log::warn!("YouTube: авторизованный TVHTML5 не сработал ({error}), пробую резервный путь");
@@ -697,7 +704,41 @@ impl Youtube {
         if info.title.trim().is_empty() {
             info.title = info.id.clone();
         }
-        Ok((info, stream))
+
+        if self.uncensored_enabled.load(Ordering::Acquire)
+            && let Some(replacement) = tokio::time::timeout(
+                Duration::from_secs(8),
+                self.uncensored.find(&info, stream.duration, async |query| {
+                    self.remote.search_songs(&query, "").await
+                }),
+            )
+            .await
+            .ok()
+            .flatten()
+        {
+            let original_title = info.title.clone();
+            let original_author = info.author.clone();
+            let resolved = tokio::time::timeout(Duration::from_secs(8), async {
+                if !auth.is_empty() {
+                    self.remote.resolve(&replacement.id, auth.clone(), true).await
+                } else {
+                    self.remote.resolve(&replacement.id, HeaderMap::new(), prefer_tv).await
+                }
+            })
+            .await
+            .map_err(|_| "таймаут загрузки версии без цензуры".to_string())
+            .and_then(|result| result);
+            match resolved {
+                Ok((mut replacement_info, replacement_stream)) => {
+                    replacement_info.title = original_title;
+                    replacement_info.author = original_author;
+                    log::info!("YouTube: заменяю цензурированную версию на {}", replacement.id);
+                    return Ok((replacement_info, replacement_stream, Some((info, stream))));
+                }
+                Err(error) => log::debug!("YouTube: версия без цензуры недоступна, оставляю исходный трек: {error}"),
+            }
+        }
+        Ok((info, stream, None))
     }
 
     fn launch(
@@ -722,6 +763,9 @@ impl Youtube {
             Phase::Loading
         };
         state.track = tracks.first().cloned().unwrap_or_default();
+        if stream.is_none() {
+            state.replacement_for = None;
+        }
         state.stream = stream.clone();
         state.pos = start;
         state.error.clear();
@@ -767,11 +811,11 @@ impl Youtube {
         while let Some(track) = pending.pop_front() {
             let reused_stream = stream.is_some();
             let resolved = if let Some(ready) = stream.take() {
-                Ok((track.clone(), ready))
+                Ok((track, ready, None))
             } else {
-                self.resolve(track.clone(), force_tv).await
+                self.resolve(track, force_tv).await
             };
-            let (track, source) = match resolved {
+            let (track, source, original) = match resolved {
                 Ok(value) => value,
                 Err(e) => {
                     last = e;
@@ -805,6 +849,9 @@ impl Youtube {
                 let mut state = self.state.lock().unwrap();
                 if state.generation != generation {
                     return;
+                }
+                if !reused_stream || state.track.id != track.id {
+                    state.replacement_for = original.as_ref().map(|(track, _)| track.id.clone());
                 }
                 state.track = track.clone();
                 state.stream = Some(source.clone());
@@ -927,6 +974,14 @@ impl Youtube {
                 Err(error) => {
                     last = error.to_string();
                     log::warn!("YouTube: воспроизведение {last}");
+                    if let Some((original_track, original_stream)) = original {
+                        if sent {
+                            start = self.state.lock().unwrap().pos;
+                        }
+                        stream = Some(original_stream);
+                        pending.push_front(original_track);
+                        continue;
+                    }
                     let (retry, next_force_tv) = should_retry_playback(
                         sent,
                         reused_stream,
@@ -1544,7 +1599,48 @@ impl Youtube {
             "state" => Ok(Value::Null),
             "snapshot" => {
                 let radio = self.radio().await;
-                Ok(self.state.lock().unwrap().snapshot(radio))
+                let state = self.state.lock().unwrap();
+                let mut snapshot = state.snapshot(radio);
+                let enabled = self.uncensored_enabled.load(Ordering::Acquire);
+                let id = state.replacement_for.as_deref().unwrap_or(&state.track.id);
+                if enabled || state.replacement_for.is_some() {
+                    snapshot["censor_target"] = json!(id);
+                }
+                if enabled {
+                    snapshot["uncensored_enabled"] = true.into();
+                    if let Some(replacement) = self.uncensored.mark(id) {
+                        snapshot["censored"] = true.into();
+                        snapshot["uncensored_replacement"] = json!(replacement);
+                    }
+                }
+                Ok(snapshot)
+            }
+            "censored_list" => self.censored_list(),
+            "save_censored" => {
+                let raw = args["id"].as_str().unwrap_or("").trim();
+                let id = video_id(raw)
+                    .or_else(|| valid_id(raw).then(|| raw.to_owned()))
+                    .ok_or("Укажите ссылку или ID исходного видео YouTube")?;
+                let marked = args["marked"].as_bool().ok_or("Укажите состояние отметки")?;
+                let replacement = args["replacement"].as_str().unwrap_or("");
+                self.uncensored.set_mark(&id, marked, replacement).await?;
+                self.censored_list()
+            }
+            "mark_censored" => {
+                if !self.uncensored_enabled.load(Ordering::Acquire) {
+                    return Err("Включите поиск версий без цензуры в настройках YouTube".into());
+                }
+                let id = args["id"].as_str().filter(|id| valid_id(id)).ok_or("Неверный ID видео YouTube")?;
+                let marked = args["marked"].as_bool().ok_or("Укажите состояние отметки")?;
+                {
+                    let state = self.state.lock().unwrap();
+                    let target = state.replacement_for.as_deref().unwrap_or(&state.track.id);
+                    if target != id || !matches!(state.phase, Phase::Playing | Phase::Paused) {
+                        return Err("Трек уже сменился".into());
+                    }
+                }
+                self.uncensored.set_mark(id, marked, args["replacement"].as_str().unwrap_or("")).await?;
+                Ok(Value::Null)
             }
             "play" | "play_id" | "queue_play" | "next" | "resume_saved" => self.launch_query(op, args).await,
             "library" => self.load_library(
@@ -1683,6 +1779,27 @@ impl Youtube {
             }
             _ => Err("Неизвестная команда плеера".into()),
         }
+    }
+
+    fn censored_list(&self) -> Result<Value, String> {
+        let marks = self.uncensored.marks()?;
+        let state = self.state.lock().unwrap();
+        let items: Vec<_> = marks
+            .into_iter()
+            .map(|(id, replacement)| {
+                let track = if state.track.id == id {
+                    Some(&state.track)
+                } else {
+                    state.history.get(&id).map(|entry| &entry.track)
+                };
+                json!({
+                    "id": id, "replacement": replacement,
+                    "title": track.filter(|track| !needs_title(track)).map(|track| &track.title),
+                    "author": track.map(|track| &track.author)
+                })
+            })
+            .collect();
+        Ok(json!({"items":items, "enabled": self.uncensored_enabled.load(Ordering::Acquire)}))
     }
 
     async fn auth_headers(&self) -> Result<HeaderMap, String> {
@@ -2866,6 +2983,39 @@ mod tests {
             .await
             .unwrap_err();
         assert!(bad_pl.contains("Неверный ID"), "{bad_pl}");
+    }
+
+    #[tokio::test]
+    async fn manages_censored_tracks_without_playback_or_enabled_substitution() {
+        let dir = std::env::temp_dir().join(format!(
+            "jarvis-censored-list-test-{}",
+            hex::encode(random::<8>().unwrap())
+        ));
+        let host = Host::new(
+            Arc::new(|_, _| Box::pin(async { panic!("unexpected host call") })),
+            dir.clone(),
+        );
+        let yt = Arc::new(Youtube::new(host));
+        let original = "https://music.youtube.com/watch?v=original123";
+        let invalid = json!({"id":"https://example.com/watch?v=original123","marked":true});
+        assert!(yt.command("save_censored", &invalid).await.is_err());
+        let list = yt
+            .command("save_censored", &json!({"id":original,"marked":true}))
+            .await
+            .unwrap();
+        assert_eq!(list["enabled"], false);
+        assert_eq!(list["items"][0]["id"], "original123");
+        assert!(list["items"][0]["replacement"].is_null());
+        let edit = json!({"id":"original123","marked":true,"replacement":"explicit123"});
+        yt.command("save_censored", &edit).await.unwrap();
+        let list = yt.command("censored_list", &Value::Null).await.unwrap();
+        assert_eq!(list["items"][0]["replacement"], "explicit123");
+        let list = yt
+            .command("save_censored", &json!({"id":"original123","marked":false}))
+            .await
+            .unwrap();
+        assert_eq!(list["items"], json!([]));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

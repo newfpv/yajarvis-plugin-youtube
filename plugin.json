@@ -1,7 +1,7 @@
 {
   "id": "youtube",
   "name": "YouTube",
-  "version": "1.1.17",
+  "version": "1.1.18",
   "description": "Поиск и воспроизведение YouTube, очередь, история, лайки, плейлисты, вход в аккаунт и пропуск рекламы через SponsorBlock.",
   "kind": "rust",
   "main": "plugin",
@@ -20,6 +20,13 @@
       "label": "Сначала искать в YouTube Music",
       "type": "bool",
       "hint": "На запрос включится трек, а не обзор или геймплей с похожим названием. Если в YouTube Music ничего нет, поиск идёт по обычному YouTube.",
+      "default": false
+    },
+    {
+      "key": "uncensored_enabled",
+      "label": "Искать версии без цензуры",
+      "type": "bool",
+      "hint": "Применяет сохранённые замены. Для отмеченных треков без ссылки ищет explicit-версию. При неудаче играет исходный трек.",
       "default": false
     },
     {
