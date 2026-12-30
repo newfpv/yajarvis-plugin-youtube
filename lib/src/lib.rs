@@ -216,6 +216,24 @@ impl State {
         self.queue.pop_front()
     }
 
+    fn shuffle_upcoming(&mut self, radio: bool) -> Result<(), &'static str> {
+        if self.phase == Phase::Idle {
+            return Err("Сейчас нет активной очереди");
+        }
+        let include_related = radio && !self.playlist;
+        let count = self.forward.len() + self.queue.len()
+            + if include_related { self.related.len() } else { 0 };
+        if count < 2 {
+            return Err("Для перемешивания нужны хотя бы два предстоящих трека");
+        }
+        self.queue.extend(self.forward.drain(..).rev());
+        if include_related {
+            self.queue.append(&mut self.related);
+        }
+        shuffle_tracks(self.queue.make_contiguous());
+        Ok(())
+    }
+
     // Indices refer to the displayed prefix of the queue, followed by radio picks.
     fn edit_queue(&mut self, op: &str, args: &Value, radio: bool) -> Result<Track, String> {
         let changed = "Очередь уже изменилась";
@@ -1351,10 +1369,14 @@ impl Youtube {
             "play" => {
                 if let Some(pid) = playlist_id_from_url(&query) {
                     drop(lock);
-                    let res = self.play_playlist_op(&json!({"id": pid})).await?;
+                    let res = self.play_playlist_op(&json!({"id": pid, "shuffle": args["shuffle"]})).await?;
                     return Ok(res["track"].clone());
                 }
                 let tracks = self.search(&query, false).await?;
+                if args["shuffle"] == true {
+                    let (started, _) = self.play_track_list(lock, tracks, 0, true, false, None).await?;
+                    return Ok(json!(started));
+                }
                 self.state.lock().unwrap().personal = false;
                 (tracks, 0.0)
             }
@@ -1745,6 +1767,12 @@ impl Youtube {
     async fn command(self: &Arc<Self>, op: &str, args: &Value) -> Result<Value, String> {
         match op {
             "state" => Ok(Value::Null),
+            "shuffle" => {
+                let _lock = self.request.lock().await;
+                let radio = self.radio().await;
+                self.state.lock().unwrap().shuffle_upcoming(radio)?;
+                Ok(Value::Null)
+            }
             "snapshot" => {
                 let radio = self.radio().await;
                 let state = self.state.lock().unwrap();
@@ -2710,6 +2738,33 @@ fn describe(track: &Track) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shuffle_updates_upcoming_tracks_without_resuming_or_replacing_the_current_track() {
+        for phase in [Phase::Playing, Phase::Paused] {
+            let track = |id: &str| Track { id: id.into(), ..Default::default() };
+            let mut state = State {
+                phase,
+                generation: 7,
+                track: track("current"),
+                pos: 12.5,
+                queue: [track("queued")].into(),
+                related: [track("related")].into(),
+                forward: vec![track("forward")],
+                ..Default::default()
+            };
+            state.shuffle_upcoming(true).unwrap();
+            assert!(state.phase == phase);
+            assert_eq!((state.track.id.as_str(), state.pos, state.generation), ("current", 12.5, 7));
+            assert!(state.forward.is_empty() && state.related.is_empty());
+            let mut ids = Vec::new();
+            while let Some(track) = state.advance_queue() {
+                ids.push(track.id);
+            }
+            ids.sort();
+            assert_eq!(ids, ["forward", "queued", "related"]);
+        }
+    }
+
     use super::*;
 
     #[test]
