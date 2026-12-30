@@ -102,6 +102,7 @@ struct State {
     stream: Option<Stream>,
     replacement_original: Option<(Track, Stream)>,
     queue: VecDeque<Track>,
+    original_order: Vec<String>,
     related: VecDeque<Track>,
     history: BTreeMap<String, Saved>,
     liked_ids: HashSet<String>,
@@ -216,15 +217,32 @@ impl State {
         self.queue.pop_front()
     }
 
-    fn shuffle_upcoming(&mut self, radio: bool) -> Result<(), &'static str> {
+    fn set_shuffle(&mut self, on: bool, radio: bool) -> Result<(), &'static str> {
         if self.phase == Phase::Idle {
             return Err("Сейчас нет активной очереди");
+        }
+        if !on {
+            let original_order = std::mem::take(&mut self.original_order);
+            if !original_order.is_empty() {
+                self.queue.make_contiguous().sort_by_cached_key(|track| {
+                    original_order.iter().position(|id| id == &track.id).unwrap_or(usize::MAX)
+                });
+            }
+            return Ok(());
         }
         let include_related = radio && !self.playlist;
         let count = self.forward.len() + self.queue.len()
             + if include_related { self.related.len() } else { 0 };
         if count < 2 {
             return Err("Для перемешивания нужны хотя бы два предстоящих трека");
+        }
+        let upcoming = self.forward.iter().rev()
+            .chain(&self.queue)
+            .chain(self.related.iter().filter(|_| include_related));
+        for track in upcoming {
+            if !self.original_order.contains(&track.id) {
+                self.original_order.push(track.id.clone());
+            }
         }
         self.queue.extend(self.forward.drain(..).rev());
         if include_related {
@@ -1508,6 +1526,7 @@ impl Youtube {
                 state.shorts = None;
                 state.repeat_all = false;
                 state.queue.clear();
+                state.original_order.clear();
                 state.related.clear();
             }
         }
@@ -1655,6 +1674,7 @@ impl Youtube {
                 let mut state = self.state.lock().unwrap();
                 if state.generation == generation {
                     state.queue.clear();
+                    state.original_order.clear();
                     state.played.clear();
                     state.playlist = false;
                     state.shorts = None;
@@ -1723,6 +1743,7 @@ impl Youtube {
                     state.proposal = None;
                     state.played.clear();
                     state.queue.clear();
+                    state.original_order.clear();
                     state.playlist = false;
                     state.shorts = None;
                     state.repeat_all = false;
@@ -1770,7 +1791,7 @@ impl Youtube {
             "shuffle" => {
                 let _lock = self.request.lock().await;
                 let radio = self.radio().await;
-                self.state.lock().unwrap().shuffle_upcoming(radio)?;
+                self.state.lock().unwrap().set_shuffle(args["on"] != false, radio)?;
                 Ok(Value::Null)
             }
             "snapshot" => {
@@ -1923,6 +1944,7 @@ impl Youtube {
             "radio_reset" => {
                 let mut state = self.state.lock().unwrap();
                 state.queue.clear();
+                state.original_order.clear();
                 state.related.clear();
                 state.personal = false;
                 Ok(Value::Null)
@@ -2295,7 +2317,9 @@ impl Youtube {
             return Err("В списке нет доступных треков".into());
         }
         let mut played = VecDeque::new();
+        let mut original_order = Vec::new();
         if shuffle {
+            original_order.extend(tracks.iter().map(|track| track.id.clone()));
             shuffle_tracks(&mut tracks);
         } else if start_index > 0 {
             if start_index >= tracks.len() {
@@ -2318,6 +2342,10 @@ impl Youtube {
             return Ok((first, added));
         }
         let total = tracks.len();
+        if shuffle {
+            let selected: HashSet<_> = tracks.iter().map(|track| &track.id).collect();
+            original_order.retain(|id| selected.contains(id));
+        }
         let first = tracks.remove(0);
         self.state.lock().unwrap().remember_previous();
         let (_, generation) = self.halt(false).await;
@@ -2330,6 +2358,7 @@ impl Youtube {
                 state.shorts = shorts;
                 state.played = played;
                 state.queue = tracks.into();
+                state.original_order = original_order;
             }
         }
         let finished = self.launch(generation, vec![first], 0.0, None, false, false, false);
@@ -2752,16 +2781,16 @@ mod tests {
                 forward: vec![track("forward")],
                 ..Default::default()
             };
-            state.shuffle_upcoming(true).unwrap();
+            state.set_shuffle(true, true).unwrap();
             assert!(state.phase == phase);
             assert_eq!((state.track.id.as_str(), state.pos, state.generation), ("current", 12.5, 7));
             assert!(state.forward.is_empty() && state.related.is_empty());
-            let mut ids = Vec::new();
-            while let Some(track) = state.advance_queue() {
-                ids.push(track.id);
-            }
-            ids.sort();
-            assert_eq!(ids, ["forward", "queued", "related"]);
+            state.queue.make_contiguous().sort_by(|a, b| b.id.cmp(&a.id));
+            state.set_shuffle(false, true).unwrap();
+            assert!(state.phase == phase);
+            assert_eq!((state.track.id.as_str(), state.pos, state.generation), ("current", 12.5, 7));
+            assert_eq!(state.queue.iter().map(|track| track.id.as_str()).collect::<Vec<_>>(),
+                ["forward", "queued", "related"]);
         }
     }
 
