@@ -15,7 +15,9 @@ pub const WEB_VERSION: &str = "2.20261112.01.00";
 pub const TV_AGENT: &str = "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1";
 const TV_VERSION: &str = "4.20240101";
 const TV_BROWSE_VERSION: &str = "7.20260114.12.00";
-const WEB_REMIX_VERSION: &str = "1.20260114.01.00";
+pub(crate) const WEB_REMIX_VERSION: &str = "1.20260114.01.00";
+pub const SUPERMIX_PLAYLIST_ID: &str = "RDTMAK5uy_kset8DisdE7LSD4TNjEVvrKRTmG7a56sY";
+pub const PARAMS_COMMUNITY_PLAYLISTS: &str = "EgeKAQQoAEABagwQDhAKEAMQBRAJEAQ%3D";
 const VR_VERSION: &str = "1.65.10";
 const VR_AGENT: &str = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
 
@@ -1082,6 +1084,45 @@ impl Remote {
             ["sectionListRenderer"]["contents"];
         Ok(parse_playlists(section))
     }
+    pub async fn supermix(&self, music_headers: HeaderMap) -> Result<Vec<Track>, String> {
+        if music_headers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let client = self.host.client().await?;
+        let next_body = json!({
+            "context": {"client": web_remix()},
+            "playlistId": SUPERMIX_PLAYLIST_ID
+        });
+        if let Ok(data) = post_music_authed(&client, "next", &next_body, music_headers.clone()).await
+        {
+            let tracks = parse_music_tracks(&data);
+            if !tracks.is_empty() {
+                return Ok(tracks);
+            }
+        }
+        let browse_body = json!({
+            "context": {"client": web_remix()},
+            "browseId": format!("VL{SUPERMIX_PLAYLIST_ID}")
+        });
+        let data = post_music_authed(&client, "browse", &browse_body, music_headers).await?;
+        Ok(parse_music_tracks(&data))
+    }
+
+    pub async fn search_music_playlists(
+        &self,
+        query: &str,
+        headers: HeaderMap,
+    ) -> Result<Vec<Playlist>, String> {
+        let client = self.host.client().await?;
+        let body = json!({
+            "context": {"client": web_remix()},
+            "query": query,
+            "params": PARAMS_COMMUNITY_PLAYLISTS
+        });
+        let data = post_music(&client, "search", &body, headers).await?;
+        Ok(parse_playlists(&data))
+    }
+
     pub async fn mix(&self, id: &str, mut headers: HeaderMap) -> Result<Vec<Track>, String> {
         strip_bearer(&mut headers);
         let client = self.host.client().await?;
@@ -1322,6 +1363,25 @@ async fn post_music(
         headers.remove(reqwest::header::AUTHORIZATION);
         headers.remove(reqwest::header::COOKIE);
     }
+    post_music_raw(client, path, body, headers).await
+}
+
+async fn post_music_authed(
+    client: &Client,
+    path: &str,
+    body: &Value,
+    mut headers: HeaderMap,
+) -> Result<Value, String> {
+    strip_bearer(&mut headers);
+    post_music_raw(client, path, body, headers).await
+}
+
+async fn post_music_raw(
+    client: &Client,
+    path: &str,
+    body: &Value,
+    headers: HeaderMap,
+) -> Result<Value, String> {
     let response = client
         .post(format!(
             "https://music.youtube.com/youtubei/v1/{path}?prettyPrint=false"
@@ -1334,6 +1394,103 @@ async fn post_music(
         .await
         .map_err(|_| "Нет соединения с YouTube")?;
     response_json(response).await
+}
+
+pub(crate) fn parse_music_tracks(root: &Value) -> Vec<Track> {
+    fn walk(value: &Value, out: &mut Vec<Track>, seen: &mut HashSet<String>, depth: u8) {
+        if out.len() >= 100 || depth >= 20 {
+            return;
+        }
+        match value {
+            Value::Array(list) => {
+                for item in list {
+                    walk(item, out, seen, depth + 1);
+                }
+            }
+            Value::Object(map) => {
+                if let Some(panel) = map.get("playlistPanelVideoRenderer") {
+                    let id = panel["videoId"].as_str().unwrap_or_default();
+                    let title = label(&panel["title"]);
+                    let author = label(&panel["shortBylineText"]);
+                    if valid_id(id) && !title.is_empty() && seen.insert(id.to_string()) {
+                        out.push(Track {
+                            id: id.to_string(),
+                            title,
+                            author,
+                        });
+                    }
+                    return;
+                }
+                if let Some(item) = map.get("musicResponsiveListItemRenderer") {
+                    let id = item["playlistItemData"]["videoId"]
+                        .as_str()
+                        .unwrap_or_default();
+                    let cols = item["flexColumns"].as_array();
+                    let title = cols
+                        .and_then(|c| c.first())
+                        .map(|c| label(&c["musicResponsiveListItemFlexColumnRenderer"]["text"]))
+                        .unwrap_or_default();
+                    let author = cols
+                        .and_then(|c| c.get(1))
+                        .map(|c| label(&c["musicResponsiveListItemFlexColumnRenderer"]["text"]))
+                        .unwrap_or_default();
+                    if valid_id(id) && !title.is_empty() && seen.insert(id.to_string()) {
+                        out.push(Track {
+                            id: id.to_string(),
+                            title,
+                            author,
+                        });
+                    }
+                    return;
+                }
+                for child in map.values() {
+                    walk(child, out, seen, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    walk(root, &mut out, &mut seen, 0);
+    out
+}
+
+pub fn rank_playlists(query: &str, playlists: Vec<Playlist>) -> Vec<Playlist> {
+    let q_lower = query.to_lowercase();
+    let query_has_cyrillic = q_lower.chars().any(|c| matches!(c, 'а'..='я' | 'ё'));
+    let tokens: Vec<&str> = q_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 3)
+        .collect();
+    let spam = ["shorts", "tiktok", "10 hours", "1 hour loop", "10 часов", "24/7"];
+    let mut seen = HashSet::new();
+    let mut scored: Vec<(i32, usize, Playlist)> = playlists
+        .into_iter()
+        .enumerate()
+        .filter(|(_, p)| {
+            if p.id.is_empty() || p.title.trim().is_empty() || !seen.insert(p.id.clone()) {
+                return false;
+            }
+            let t_lower = p.title.to_lowercase();
+            !spam.iter().any(|bad| !q_lower.contains(bad) && t_lower.contains(bad))
+        })
+        .map(|(idx, p)| {
+            let t_lower = p.title.to_lowercase();
+            let mut score = 0i32;
+            for tok in &tokens {
+                if t_lower.contains(tok) {
+                    score += 10;
+                }
+            }
+            if query_has_cyrillic && t_lower.chars().any(|c| matches!(c, 'а'..='я' | 'ё')) {
+                score += 6;
+            }
+            (score, idx, p)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, _, p)| p).collect()
 }
 fn label(v: &Value) -> String {
     if let Some(s) = v.as_str().or_else(|| v["simpleText"].as_str()) {
@@ -4495,5 +4652,56 @@ mod tests {
         assert_eq!(calls, 2);
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].id, "dQw4w9WgXcQ");
+    }
+
+    #[test]
+    fn rank_playlists_prefers_russian_matches_and_filters_spam() {
+        let pls = vec![
+            Playlist {
+                id: "pl_spam".into(),
+                title: "Русские новогодние песни tiktok shorts 10 hours".into(),
+                count: "10".into(),
+                thumb: String::new(),
+            },
+            Playlist {
+                id: "pl_en".into(),
+                title: "Christmas Songs 2026".into(),
+                count: "20".into(),
+                thumb: String::new(),
+            },
+            Playlist {
+                id: "pl_ru".into(),
+                title: "Русские новогодние песни — хиты".into(),
+                count: "35".into(),
+                thumb: String::new(),
+            },
+        ];
+        let ranked = rank_playlists("русские новогодние песни", pls);
+        assert_eq!(ranked.first().map(|p| p.id.as_str()), Some("pl_ru"));
+        assert!(!ranked.iter().any(|p| p.id == "pl_spam"));
+    }
+
+    #[test]
+    fn parse_music_tracks_extracts_panel_and_list_items() {
+        let sample = json!({
+            "contents": [
+                {"playlistPanelVideoRenderer": {
+                    "videoId": "dQw4w9WgXcQ",
+                    "title": {"runs": [{"text": "Song A"}]},
+                    "shortBylineText": {"runs": [{"text": "Artist A"}]}
+                }},
+                {"musicResponsiveListItemRenderer": {
+                    "playlistItemData": {"videoId": "9bZkp7q19f0"},
+                    "flexColumns": [
+                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Song B"}]}}},
+                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Artist B"}]}}}
+                    ]
+                }}
+            ]
+        });
+        let tracks = parse_music_tracks(&sample);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].id, "dQw4w9WgXcQ");
+        assert_eq!(tracks[1].title, "Song B");
     }
 }

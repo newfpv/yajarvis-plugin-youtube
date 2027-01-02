@@ -1726,6 +1726,27 @@ impl Youtube {
                     let res = self.play_playlist_op(&json!({"id": pid, "shuffle": args["shuffle"]})).await?;
                     return Ok(res["track"].clone());
                 }
+                if is_supermix_query(&query) {
+                    drop(lock);
+                    let res = self.play_supermix_op(args).await?;
+                    return Ok(res["track"].clone());
+                }
+                if is_similar_query(&query) {
+                    let seed = {
+                        let st = self.state.lock().unwrap();
+                        st.track.id.clone()
+                    };
+                    if valid_id(&seed) {
+                        let related = self.remote.mix(&seed, self.account.web_headers()).await?;
+                        let filtered = filter_seed_tracks(related, &seed);
+                        if !filtered.is_empty() {
+                            let (started, _) = self.play_track_list(lock, filtered, 0, false, false, None).await?;
+                            return Ok(json!(started));
+                        }
+                        return Err("Не удалось подобрать похожие треки".into());
+                    }
+                    return Err("Сначала включите трек, чтобы подобрать похожие".into());
+                }
                 let tracks = self.search(&query, false).await?;
                 if args["shuffle"] == true {
                     let (started, _) = self.play_track_list(lock, tracks, 0, true, false, None).await?;
@@ -2241,6 +2262,7 @@ impl Youtube {
                 Ok(json!({"id": id, "tracks": Self::page_tracks(tracks, offset, limit), "total": total}))
             }
             "play_liked" => self.play_liked_op(args).await,
+            "play_supermix" | "wave" => self.play_supermix_op(args).await,
             "play_playlist" => self.play_playlist_op(args).await,
             "enqueue" => {
                 let _lock = self.request.lock().await;
@@ -3266,6 +3288,52 @@ impl Youtube {
         Ok(json!({"track": started, "count": count}))
     }
 
+    async fn play_supermix_op(self: &Arc<Self>, args: &Value) -> Result<Value, String> {
+        let lock = self.request.lock().await;
+        let queue = args["queue"] == true;
+        let music_headers = self.account.music_cookie_headers();
+        if !music_headers.is_empty() {
+            if let Ok(tracks) = self.remote.supermix(music_headers).await
+                && !tracks.is_empty()
+            {
+                let (started, count) = self
+                    .play_track_list(lock, tracks, 0, false, queue, None)
+                    .await?;
+                return Ok(json!({"track": started, "count": count, "playlist": "Супермикс"}));
+            }
+        }
+        let headers = self.auth_headers().await.unwrap_or_default();
+        if !headers.is_empty() {
+            if let Ok((liked, _)) = self.ensure_liked_tracks(headers, false).await
+                && !liked.is_empty()
+            {
+                let idx = (jarvis_home_common::now().unsigned_abs() as usize) % liked.len();
+                let seed = liked[idx].id.clone();
+                let mut mixed = self
+                    .remote
+                    .mix(&seed, self.account.web_headers())
+                    .await
+                    .unwrap_or_default();
+                let mut seen: HashSet<String> = mixed.iter().map(|t| t.id.clone()).collect();
+                for t in liked {
+                    if seen.insert(t.id.clone()) {
+                        mixed.push(t);
+                    }
+                    if mixed.len() >= 50 {
+                        break;
+                    }
+                }
+                if !mixed.is_empty() {
+                    let (started, count) = self
+                        .play_track_list(lock, mixed, 0, true, queue, None)
+                        .await?;
+                    return Ok(json!({"track": started, "count": count, "playlist": "Моя волна"}));
+                }
+            }
+        }
+        Err("Чтобы включить «Мою волну» или «Супермикс», войдите в аккаунт YouTube или назовите трек или жанр.".into())
+    }
+
     async fn play_playlist_op(self: &Arc<Self>, args: &Value) -> Result<Value, String> {
         let lock = self.request.lock().await;
         let raw_id = text(&args["id"]).trim().to_string();
@@ -3300,6 +3368,10 @@ impl Youtube {
 
         if raw_query.is_empty() {
             return Err("Укажите название плейлиста".into());
+        }
+        if is_supermix_query(&raw_query) {
+            drop(lock);
+            return self.play_supermix_op(args).await;
         }
 
         let headers = self.auth_headers().await.unwrap_or_default();
@@ -3339,20 +3411,26 @@ impl Youtube {
             }
         }
 
-        if let Ok(found) = self.remote.search_playlists(&raw_query, HeaderMap::new()).await {
-            for pl in found.into_iter().take(3) {
-                if let Ok((tracks, _)) = self.load_playlist_items(&pl.id, false).await
-                    && !tracks.is_empty()
-                {
-                    let (started, count) = self
-                        .play_track_list(lock, tracks, index, shuffle, queue, None)
-                        .await?;
-                    return Ok(json!({
-                        "track": started,
-                        "count": count,
-                        "playlist": pl.title
-                    }));
-                }
+        let mut combined = Vec::new();
+        if let Ok(ytm) = self.remote.search_music_playlists(&raw_query, HeaderMap::new()).await {
+            combined.extend(ytm);
+        }
+        if let Ok(web) = self.remote.search_playlists(&raw_query, HeaderMap::new()).await {
+            combined.extend(web);
+        }
+        let ranked = remote::rank_playlists(&raw_query, combined);
+        for pl in ranked.into_iter().take(4) {
+            if let Ok((tracks, _)) = self.load_playlist_items(&pl.id, false).await
+                && !tracks.is_empty()
+            {
+                let (started, count) = self
+                    .play_track_list(lock, tracks, index, shuffle, queue, None)
+                    .await?;
+                return Ok(json!({
+                    "track": started,
+                    "count": count,
+                    "playlist": pl.title
+                }));
             }
         }
 
@@ -4738,6 +4816,82 @@ mod tests {
         yt.stop().await;
         let _ = std::fs::remove_dir_all(&data);
     }
+
+    #[test]
+    fn supermix_and_similar_query_matching_avoids_song_titles() {
+        assert!(is_supermix_query("супермикс"));
+        assert!(is_supermix_query("Мой супермикс!"));
+        assert!(is_supermix_query("моя волна"));
+        assert!(is_supermix_query("Supermix"));
+        assert!(!is_supermix_query("волна dj smash"));
+        assert!(!is_supermix_query("макс корж"));
+
+        assert!(is_similar_query("похожее"));
+        assert!(is_similar_query("Включи похожую музыку"));
+        assert!(is_similar_query("радио по этому треку"));
+        assert!(is_similar_query("track radio"));
+        assert!(!is_similar_query("похожие сны группа"));
+    }
+
+    #[test]
+    fn filter_seed_tracks_excludes_current_track_and_deduplicates() {
+        let t = |id: &str| Track { id: id.into(), title: id.into(), author: String::new() };
+        let out = filter_seed_tracks(vec![t("seed1"), t("a"), t("b"), t("a"), t("seed1")], "seed1");
+        let ids: Vec<&str> = out.iter().map(|x| x.id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "b"]);
+    }
+}
+
+fn normalize_voice_phrase(q: &str) -> String {
+    q.to_lowercase()
+        .replace('ё', "е")
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_supermix_query(q: &str) -> bool {
+    matches!(
+        normalize_voice_phrase(q).as_str(),
+        "супермикс"
+            | "мой супермикс"
+            | "включи супермикс"
+            | "включи мой супермикс"
+            | "моя волна"
+            | "включи мою волну"
+            | "волна"
+            | "мои рекомендации"
+            | "рекомендации для меня"
+            | "персональный микс"
+            | "supermix"
+            | "my supermix"
+    )
+}
+
+fn is_similar_query(q: &str) -> bool {
+    matches!(
+        normalize_voice_phrase(q).as_str(),
+        "похожее"
+            | "похожие"
+            | "включи похожее"
+            | "похожую музыку"
+            | "включи похожую музыку"
+            | "радио по этому треку"
+            | "радио по треку"
+            | "включи радио по этому треку"
+            | "similar"
+            | "track radio"
+    )
+}
+
+fn filter_seed_tracks(tracks: Vec<Track>, seed: &str) -> Vec<Track> {
+    let mut seen = HashSet::new();
+    seen.insert(seed.to_string());
+    tracks
+        .into_iter()
+        .filter(|t| !t.id.is_empty() && seen.insert(t.id.clone()))
+        .collect()
 }
 
 fn should_retry_playback(
