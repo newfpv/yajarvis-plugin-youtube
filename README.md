@@ -52,7 +52,7 @@
 plugin.json      манифест: id, версия, права
 lib/             логика плагина (библиотека)
 plugin/src/      процесс плагина: JSON-RPC с ядром
-build.sh         сборка arm64 и armv7
+build.sh         сборка arm64, armv7 и android
 .github/         тесты, сборка и релиз по тегу
 ```
 
@@ -61,9 +61,12 @@ build.sh         сборка arm64 и armv7
 ```sh
 cargo test --locked --workspace   # тесты
 sh build.sh                       # dist/jarvis-plugin-arm64.zip и jarvis-plugin-armv7.zip
+PLUGIN_ARCHES=android sh build.sh # dist/jarvis-plugin-android-arm64.zip (Станция Макс)
 ```
 
-Для `build.sh` нужны Rust, [zig](https://ziglang.org) и `cargo-zigbuild`.
+Для `build.sh` нужны Rust, [zig](https://ziglang.org) и `cargo-zigbuild` (musl-таргеты arm64/armv7).
+Для android-таргета (`PLUGIN_ARCHES=android`) вместо zig нужен Android NDK — укажите `ANDROID_NDK_HOME`;
+профиль сборки при этом облегчается (opt-level=1, без fat-LTO), чтобы плагину на колонке хватало скорости.
 
 **Выпуск версии.** Поднимите `version` в `plugin.json` и отправьте тег:
 
