@@ -7,6 +7,7 @@ pub mod sponsorblock;
 
 use account::{Account, COOKIES};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use jarvis_home_common::{Host, load, normal, random, save, text};
 use remote::{
     Playlist, Remote, SearchFilter, SearchItem, SearchPage, Stream, Track,
@@ -17,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
+    io::{Read, Write},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -29,22 +31,66 @@ use tokio::{
 };
 
 const HISTORY: &str = "youtube-progress.json";
+const LIKED_CACHE_FILE: &str = "liked-cache.json.gz";
 const LIBRARY_CACHE_TTL: Duration = Duration::from_secs(300);
-// Leave time for account refresh and the response within the 30-second music RPC.
-const LIBRARY_FETCH_TIMEOUT: Duration = Duration::from_secs(24);
+// Per-page timeout for chunked/background playlist pagination.
+const PAGE_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_CONTINUATION_PAGES: usize = 200;
+
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+enum SyncState {
+    #[default]
+    Idle,
+    Growing,
+    Refreshing,
+}
+
+fn merge_tracks_front(head: Vec<Track>, existing: &[Track]) -> Vec<Track> {
+    let mut out = Vec::with_capacity(head.len() + existing.len());
+    let mut seen = HashSet::with_capacity(head.len() + existing.len());
+    for t in head {
+        if seen.insert(t.id.clone()) {
+            out.push(t);
+        }
+    }
+    for t in existing {
+        if seen.insert(t.id.clone()) {
+            out.push(t.clone());
+        }
+    }
+    out
+}
+
+fn reported_total(len: usize, sync: SyncState) -> usize {
+    if sync == SyncState::Growing {
+        len.saturating_add(1)
+    } else {
+        len
+    }
+}
 
 #[derive(Default)]
 struct LibraryCache {
     liked: Option<(Instant, Vec<Track>)>,
+    liked_gen: u64,
+    liked_sync: SyncState,
+    liked_follow_gen: Option<u64>,
     playlists: Option<(Instant, Vec<Playlist>)>,
     items: BTreeMap<String, (Instant, Vec<Track>)>,
+    playlist_gen: BTreeMap<String, u64>,
+    playlist_sync: BTreeMap<String, SyncState>,
 }
 
 impl LibraryCache {
     fn clear(&mut self) {
         self.liked = None;
+        self.liked_gen = self.liked_gen.wrapping_add(1);
+        self.liked_sync = SyncState::Idle;
+        self.liked_follow_gen = None;
         self.playlists = None;
         self.items.clear();
+        self.playlist_gen.clear();
+        self.playlist_sync.clear();
     }
 }
 
@@ -372,6 +418,10 @@ pub struct Youtube {
     request: AsyncMutex<()>,
     shorts_refill: AsyncMutex<()>,
     library_cache: AsyncMutex<LibraryCache>,
+    liked_init_lock: AsyncMutex<()>,
+    playlist_init_lock: AsyncMutex<()>,
+    liked_notify: Arc<Notify>,
+    playlist_notify: Arc<Notify>,
     save_lock: Arc<AsyncMutex<()>>,
     wake: Notify,
     closed: AtomicBool,
@@ -397,6 +447,10 @@ impl Youtube {
             request: AsyncMutex::default(),
             shorts_refill: AsyncMutex::default(),
             library_cache: AsyncMutex::default(),
+            liked_init_lock: AsyncMutex::default(),
+            playlist_init_lock: AsyncMutex::default(),
+            liked_notify: Arc::new(Notify::new()),
+            playlist_notify: Arc::new(Notify::new()),
             save_lock: Arc::new(AsyncMutex::default()),
             wake: Notify::new(),
             closed: AtomicBool::new(false),
@@ -1873,12 +1927,23 @@ impl Youtube {
             "playlist_items" => {
                 let raw_id = text(&args["id"]);
                 let id = normalize_playlist_id(&raw_id).unwrap_or_else(|| raw_id.trim().to_string());
-                let tracks = self
-                    .load_playlist_items(&id, args["refresh"] == true)
-                    .await?;
                 let offset = args["offset"].as_u64().unwrap_or(0) as usize;
                 let limit = Self::page_limit(args);
-                let total = tracks.len();
+                let (mut tracks, mut sync) = self
+                    .load_playlist_items(&id, args["refresh"] == true)
+                    .await?;
+                if sync == SyncState::Growing {
+                    if offset == 0 && tracks.len() < limit.clamp(1, 50) {
+                        (tracks, sync) = self
+                            .wait_playlist_for_page(&id, 0, limit, Duration::from_secs(3))
+                            .await;
+                    } else if offset > 0 && offset >= tracks.len() {
+                        (tracks, sync) = self
+                            .wait_playlist_for_page(&id, offset, limit, Duration::from_secs(15))
+                            .await;
+                    }
+                }
+                let total = reported_total(tracks.len(), sync);
                 Ok(json!({"id": id, "tracks": Self::page_tracks(tracks, offset, limit), "total": total}))
             }
             "play_liked" => self.play_liked_op(args).await,
@@ -1969,7 +2034,7 @@ impl Youtube {
                     .set_cookies(&self.remote, args["cookies"].as_str().unwrap_or_default())
                     .await?;
                 self.account.clear_profile_cache().await;
-                self.library_cache.lock().await.clear();
+                self.clear_liked_cache_and_disk().await;
                 let mut state = self.state.lock().unwrap();
                 state.liked_ids.clear();
                 state.liked_loaded = false;
@@ -1979,7 +2044,7 @@ impl Youtube {
             "cookies_clear" => {
                 self.account.clear_cookies()?;
                 self.account.clear_profile_cache().await;
-                self.library_cache.lock().await.clear();
+                self.clear_liked_cache_and_disk().await;
                 let mut state = self.state.lock().unwrap();
                 state.liked_ids.clear();
                 state.liked_loaded = false;
@@ -1993,7 +2058,7 @@ impl Youtube {
             "account_logout" => {
                 self.account.logout().await?;
                 let _ = self.account.clear_cookies();
-                self.library_cache.lock().await.clear();
+                self.clear_liked_cache_and_disk().await;
                 let mut state = self.state.lock().unwrap();
                 state.liked_ids.clear();
                 state.liked_loaded = false;
@@ -2032,35 +2097,584 @@ impl Youtube {
         self.account.headers(false).await
     }
 
-    async fn load_library(&self, refresh: bool, offset: usize, limit: usize) -> Result<Value, String> {
+    fn liked_cache_path(&self) -> std::path::PathBuf {
+        self.host.data.join(LIKED_CACHE_FILE)
+    }
+
+    fn load_liked_disk_cache(&self) -> Option<Vec<Track>> {
+        let raw = std::fs::read(self.liked_cache_path()).ok()?;
+        let mut dec = GzDecoder::new(&raw[..]);
+        let mut json_bytes = Vec::new();
+        dec.read_to_end(&mut json_bytes).ok()?;
+        let tracks: Vec<Track> = serde_json::from_slice(&json_bytes).ok()?;
+        (!tracks.is_empty()).then_some(tracks)
+    }
+
+    fn save_liked_disk_cache(&self, tracks: &[Track]) {
+        if tracks.is_empty() {
+            return;
+        }
+        let Ok(json_bytes) = serde_json::to_vec(tracks) else {
+            return;
+        };
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        if enc.write_all(&json_bytes).is_err() {
+            return;
+        }
+        let Ok(compressed) = enc.finish() else {
+            return;
+        };
+        let path = self.liked_cache_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = self.host.data.join(format!("{LIKED_CACHE_FILE}.tmp"));
+        if std::fs::write(&tmp, compressed).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+
+    fn remove_liked_disk_cache(&self) {
+        let _ = std::fs::remove_file(self.liked_cache_path());
+        let _ = std::fs::remove_file(self.host.data.join(format!("{LIKED_CACHE_FILE}.tmp")));
+    }
+
+    async fn save_liked_disk_cache_if_gen(&self, my_gen: u64, tracks: &[Track]) {
+        let _guard = self.save_lock.lock().await;
+        if self.library_cache.lock().await.liked_gen != my_gen {
+            return;
+        }
+        self.save_liked_disk_cache(tracks);
+    }
+
+    async fn clear_liked_cache_and_disk(&self) {
+        let _guard = self.save_lock.lock().await;
+        self.library_cache.lock().await.clear();
+        self.remove_liked_disk_cache();
+        self.liked_notify.notify_waiters();
+        self.playlist_notify.notify_waiters();
+    }
+
+    fn append_to_followed_queue(&self, follow_gen: Option<u64>, new_tracks: &[Track]) {
+        let Some(play_gen) = follow_gen else {
+            return;
+        };
+        if new_tracks.is_empty() {
+            return;
+        }
+        let mut st = self.state.lock().unwrap();
+        if st.generation != play_gen || !st.playlist {
+            return;
+        }
+        let mut existing: HashSet<String> = st.queue.iter().map(|t| t.id.clone()).collect();
+        if !st.track.id.is_empty() {
+            existing.insert(st.track.id.clone());
+        }
+        for t in &st.played {
+            existing.insert(t.id.clone());
+        }
+        const MAX_QUEUE: usize = 100;
+        let mut added = 0usize;
+        for t in new_tracks {
+            if st.queue.len() >= MAX_QUEUE {
+                break;
+            }
+            if existing.insert(t.id.clone()) {
+                st.queue.push_back(t.clone());
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.wake.notify_one();
+        }
+    }
+
+    async fn fetch_browse_page_with_retry(
+        &self,
+        playlist_id: &str,
+        token: Option<&str>,
+        headers: &HeaderMap,
+        seen: &mut HashSet<String>,
+    ) -> Result<remote::PlaylistPage, String> {
+        const BACKOFF_MS: [u64; 2] = [1000, 2500];
+        let mut last_err = String::new();
+        for attempt in 0..=BACKOFF_MS.len() {
+            if self.closed.load(Ordering::Relaxed) {
+                return Err("Плагин остановлен".into());
+            }
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(BACKOFF_MS[attempt - 1])).await;
+                if self.closed.load(Ordering::Relaxed) {
+                    return Err("Плагин остановлен".into());
+                }
+            }
+            match tokio::time::timeout(
+                PAGE_FETCH_TIMEOUT,
+                self.remote
+                    .browse_playlist_page(playlist_id, token, headers, seen),
+            )
+            .await
+            {
+                Ok(Ok(page)) => return Ok(page),
+                Ok(Err(err)) => {
+                    if err.contains("войти заново") {
+                        return Err(err);
+                    }
+                    last_err = err;
+                }
+                Err(_) => {
+                    last_err = "таймаут страницы".into();
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    fn spawn_liked_continuation(
+        self: &Arc<Self>,
+        headers: HeaderMap,
+        my_gen: u64,
+        first_next: String,
+        mut seen: HashSet<String>,
+    ) {
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut token = first_next;
+            let mut visited = HashSet::new();
+            visited.insert(token.clone());
+            let mut pages = 1usize;
+            while pages < MAX_CONTINUATION_PAGES && !me.closed.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                {
+                    let cache = me.library_cache.lock().await;
+                    if cache.liked_gen != my_gen {
+                        return;
+                    }
+                }
+                let page = match me
+                    .fetch_browse_page_with_retry("LM", Some(&token), &headers, &mut seen)
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(err) => {
+                        let (total, snapshot) = {
+                            let mut cache = me.library_cache.lock().await;
+                            if cache.liked_gen != my_gen {
+                                me.liked_notify.notify_waiters();
+                                return;
+                            }
+                            cache.liked_sync = SyncState::Idle;
+                            let snapshot = cache.liked.as_ref().map(|(_, v)| v.clone());
+                            (snapshot.as_ref().map_or(0, Vec::len), snapshot)
+                        };
+                        me.liked_notify.notify_waiters();
+                        if let Some(ref v) = snapshot {
+                            me.save_liked_disk_cache_if_gen(my_gen, v).await;
+                        }
+                        log::warn!(
+                            "YouTube: догрузка лайков остановилась на стр. {} ({err}), сохранено {total} треков",
+                            pages + 1
+                        );
+                        return;
+                    }
+                };
+                pages += 1;
+                let (follow_gen, snapshot_to_save, total_now) = {
+                    let mut cache = me.library_cache.lock().await;
+                    if cache.liked_gen != my_gen {
+                        me.liked_notify.notify_waiters();
+                        return;
+                    }
+                    let follow = cache.liked_follow_gen;
+                    if !page.tracks.is_empty() {
+                        if let Some((at, list)) = cache.liked.as_mut() {
+                            list.extend(page.tracks.iter().cloned());
+                            *at = Instant::now();
+                        } else {
+                            cache.liked = Some((Instant::now(), page.tracks.clone()));
+                        }
+                    }
+                    let total = cache.liked.as_ref().map_or(0, |(_, v)| v.len());
+                    let snap = if pages.is_multiple_of(5) || page.next.is_none() {
+                        cache.liked.as_ref().map(|(_, v)| v.clone())
+                    } else {
+                        None
+                    };
+                    if page.next.is_none() {
+                        cache.liked_sync = SyncState::Idle;
+                    }
+                    (follow, snap, total)
+                };
+                me.liked_notify.notify_waiters();
+                if !page.tracks.is_empty() {
+                    {
+                        let mut st = me.state.lock().unwrap();
+                        for t in &page.tracks {
+                            st.liked_ids.insert(t.id.clone());
+                        }
+                        st.liked_loaded = true;
+                        me.wake.notify_one();
+                    }
+                    me.append_to_followed_queue(follow_gen, &page.tracks);
+                }
+                if let Some(ref snap) = snapshot_to_save {
+                    me.save_liked_disk_cache_if_gen(my_gen, snap).await;
+                }
+                let Some(next) = page.next else {
+                    log::info!("YouTube: загружены все лайки ({total_now} треков, {pages} стр.)");
+                    return;
+                };
+                if !visited.insert(next.clone()) {
+                    let mut cache = me.library_cache.lock().await;
+                    if cache.liked_gen == my_gen {
+                        cache.liked_sync = SyncState::Idle;
+                        if let Some((_, v)) = cache.liked.as_ref() {
+                            let snap = v.clone();
+                            drop(cache);
+                            me.liked_notify.notify_waiters();
+                            me.save_liked_disk_cache_if_gen(my_gen, &snap).await;
+                        } else {
+                            drop(cache);
+                            me.liked_notify.notify_waiters();
+                        }
+                    }
+                    log::warn!("YouTube: повтор страницы лайков на стр. {pages}, сохранено {total_now} треков");
+                    return;
+                }
+                token = next;
+            }
+            let mut cache = me.library_cache.lock().await;
+            if cache.liked_gen == my_gen {
+                cache.liked_sync = SyncState::Idle;
+                if let Some((_, v)) = cache.liked.as_ref() {
+                    let snap = v.clone();
+                    drop(cache);
+                    me.liked_notify.notify_waiters();
+                    me.save_liked_disk_cache_if_gen(my_gen, &snap).await;
+                } else {
+                    drop(cache);
+                    me.liked_notify.notify_waiters();
+                }
+            } else {
+                drop(cache);
+                me.liked_notify.notify_waiters();
+            }
+        });
+    }
+
+    fn spawn_liked_full_refresh(self: &Arc<Self>, headers: HeaderMap, my_gen: u64) {
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut seen = HashSet::new();
+            let mut all = Vec::new();
+            let mut visited = HashSet::new();
+            let mut token: Option<String> = None;
+            let mut pages = 0usize;
+            while pages < MAX_CONTINUATION_PAGES && !me.closed.load(Ordering::Relaxed) {
+                if pages > 0 {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                {
+                    let cache = me.library_cache.lock().await;
+                    if cache.liked_gen != my_gen {
+                        return;
+                    }
+                }
+                let page = match me
+                    .fetch_browse_page_with_retry("LM", token.as_deref(), &headers, &mut seen)
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(err) => {
+                        log::warn!("YouTube: фоновое обновление лайков прервалось на стр. {} ({err})", pages + 1);
+                        break;
+                    }
+                };
+                pages += 1;
+                all.extend(page.tracks);
+                let Some(next) = page.next else {
+                    break;
+                };
+                if !visited.insert(next.clone()) {
+                    break;
+                }
+                token = Some(next);
+            }
+            let follow_gen = {
+                let mut cache = me.library_cache.lock().await;
+                if cache.liked_gen != my_gen {
+                    me.liked_notify.notify_waiters();
+                    return;
+                }
+                cache.liked_sync = SyncState::Idle;
+                if !all.is_empty() {
+                    cache.liked = Some((Instant::now(), all.clone()));
+                }
+                cache.liked_follow_gen
+            };
+            me.liked_notify.notify_waiters();
+            if !all.is_empty() {
+                {
+                    let mut st = me.state.lock().unwrap();
+                    st.liked_ids = all.iter().map(|t| t.id.clone()).collect();
+                    st.liked_loaded = true;
+                    me.wake.notify_one();
+                }
+                me.append_to_followed_queue(follow_gen, &all);
+                me.save_liked_disk_cache_if_gen(my_gen, &all).await;
+                log::info!("YouTube: кэш лайков обновлён в фоне ({} треков, {pages} стр.)", all.len());
+            }
+        });
+    }
+
+    async fn wait_liked_for_page(
+        &self,
+        offset: usize,
+        limit: usize,
+        max_wait: Duration,
+    ) -> (Vec<Track>, SyncState) {
+        let deadline = tokio::time::Instant::now() + max_wait;
+        let target = if offset == 0 {
+            limit.clamp(1, 50)
+        } else {
+            offset.saturating_add(1)
+        };
+        loop {
+            let notified = self.liked_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let cache = self.library_cache.lock().await;
+                let tracks = cache
+                    .liked
+                    .as_ref()
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default();
+                if cache.liked_sync != SyncState::Growing || tracks.len() >= target {
+                    return (tracks, cache.liked_sync);
+                }
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                let cache = self.library_cache.lock().await;
+                let tracks = cache
+                    .liked
+                    .as_ref()
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default();
+                return (tracks, cache.liked_sync);
+            }
+        }
+    }
+
+    async fn ensure_liked_tracks(
+        self: &Arc<Self>,
+        headers: HeaderMap,
+        refresh: bool,
+    ) -> Result<(Vec<Track>, SyncState), String> {
+        if !refresh {
+            let cache = self.library_cache.lock().await;
+            if let Some((at, v)) = cache.liked.as_ref()
+                && (at.elapsed() < LIBRARY_CACHE_TTL || cache.liked_sync != SyncState::Idle)
+            {
+                return Ok((v.clone(), cache.liked_sync));
+            }
+        }
+
+        let _init = self.liked_init_lock.lock().await;
+
+        let existing_for_refresh: Option<Vec<Track>> = {
+            let mut cache = self.library_cache.lock().await;
+            if !refresh {
+                if let Some((at, v)) = cache.liked.as_ref() {
+                    if at.elapsed() < LIBRARY_CACHE_TTL || cache.liked_sync != SyncState::Idle {
+                        return Ok((v.clone(), cache.liked_sync));
+                    }
+                    let v = v.clone();
+                    cache.liked_gen = cache.liked_gen.wrapping_add(1);
+                    cache.liked_sync = SyncState::Refreshing;
+                    cache.liked = Some((Instant::now(), v.clone()));
+                    let my_gen = cache.liked_gen;
+                    drop(cache);
+                    self.spawn_liked_full_refresh(headers, my_gen);
+                    return Ok((v, SyncState::Refreshing));
+                }
+                drop(cache);
+                if let Some(disk_tracks) = self.load_liked_disk_cache() {
+                    let my_gen = {
+                        let mut cache = self.library_cache.lock().await;
+                        cache.liked_gen = cache.liked_gen.wrapping_add(1);
+                        cache.liked_sync = SyncState::Refreshing;
+                        cache.liked = Some((Instant::now(), disk_tracks.clone()));
+                        cache.liked_gen
+                    };
+                    {
+                        let mut st = self.state.lock().unwrap();
+                        st.liked_ids = disk_tracks.iter().map(|t| t.id.clone()).collect();
+                        st.liked_loaded = true;
+                        self.wake.notify_one();
+                    }
+                    self.spawn_liked_full_refresh(headers, my_gen);
+                    return Ok((disk_tracks, SyncState::Refreshing));
+                }
+                None
+            } else {
+                if cache.liked_sync != SyncState::Idle
+                    && let Some((_, v)) = cache.liked.as_ref()
+                {
+                    return Ok((v.clone(), cache.liked_sync));
+                }
+                let mem = cache.liked.as_ref().map(|(_, v)| v.clone());
+                drop(cache);
+                mem.or_else(|| self.load_liked_disk_cache())
+            }
+        };
+
+        if let Some(existing) = existing_for_refresh
+            && !existing.is_empty()
+        {
+            let mut seen = HashSet::new();
+            let page1 = match tokio::time::timeout(
+                PAGE_FETCH_TIMEOUT,
+                self.remote.browse_playlist_page("LM", None, &headers, &mut seen),
+            )
+            .await
+            {
+                Ok(Ok(p)) => p,
+                Ok(Err(e)) => return Err(e),
+                Err(_) => return Err("YouTube не успел обновить первую страницу лайков".into()),
+            };
+            let has_more = page1.next.is_some();
+            let merged = if has_more {
+                merge_tracks_front(page1.tracks, &existing)
+            } else {
+                page1.tracks
+            };
+            let (sync_state, my_gen) = {
+                let mut cache = self.library_cache.lock().await;
+                cache.liked_gen = cache.liked_gen.wrapping_add(1);
+                let sync = if has_more {
+                    SyncState::Refreshing
+                } else {
+                    SyncState::Idle
+                };
+                cache.liked_sync = sync;
+                cache.liked = Some((Instant::now(), merged.clone()));
+                (sync, cache.liked_gen)
+            };
+            {
+                let mut st = self.state.lock().unwrap();
+                st.liked_ids = merged.iter().map(|t| t.id.clone()).collect();
+                st.liked_loaded = true;
+                self.wake.notify_one();
+            }
+            if has_more {
+                self.spawn_liked_full_refresh(headers, my_gen);
+            } else {
+                self.save_liked_disk_cache_if_gen(my_gen, &merged).await;
+            }
+            self.liked_notify.notify_waiters();
+            return Ok((merged, sync_state));
+        }
+
+        let my_gen = {
+            let mut cache = self.library_cache.lock().await;
+            cache.liked_gen = cache.liked_gen.wrapping_add(1);
+            cache.liked_sync = SyncState::Growing;
+            cache.liked_follow_gen = None;
+            cache.liked_gen
+        };
+
+        let mut seen = HashSet::new();
+        let page1 = match tokio::time::timeout(
+            PAGE_FETCH_TIMEOUT,
+            self.remote.browse_playlist_page("LM", None, &headers, &mut seen),
+        )
+        .await
+        {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => {
+                let mut cache = self.library_cache.lock().await;
+                if cache.liked_gen == my_gen {
+                    cache.liked_sync = SyncState::Idle;
+                }
+                drop(cache);
+                self.liked_notify.notify_waiters();
+                return Err(e);
+            }
+            Err(_) => {
+                let mut cache = self.library_cache.lock().await;
+                if cache.liked_gen == my_gen {
+                    cache.liked_sync = SyncState::Idle;
+                }
+                drop(cache);
+                self.liked_notify.notify_waiters();
+                return Err("YouTube не успел загрузить первую страницу лайков".into());
+            }
+        };
+
+        let tracks = page1.tracks;
+        let sync_state = if page1.next.is_some() {
+            SyncState::Growing
+        } else {
+            SyncState::Idle
+        };
+        let is_current = {
+            let mut cache = self.library_cache.lock().await;
+            if cache.liked_gen == my_gen {
+                cache.liked = Some((Instant::now(), tracks.clone()));
+                cache.liked_sync = sync_state;
+                true
+            } else {
+                false
+            }
+        };
+        if is_current {
+            {
+                let mut st = self.state.lock().unwrap();
+                st.liked_ids = tracks.iter().map(|t| t.id.clone()).collect();
+                st.liked_loaded = true;
+                self.wake.notify_one();
+            }
+            self.save_liked_disk_cache_if_gen(my_gen, &tracks).await;
+            if let Some(next_token) = page1.next {
+                log::info!(
+                    "YouTube: открыта 1-я страница лайков ({} треков), догружаю остальные в фоне",
+                    tracks.len()
+                );
+                self.spawn_liked_continuation(headers, my_gen, next_token, seen);
+            }
+        }
+        self.liked_notify.notify_waiters();
+        Ok((tracks, sync_state))
+    }
+
+    async fn load_library(
+        self: &Arc<Self>,
+        refresh: bool,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Value, String> {
         let headers = self.auth_headers().await?;
         if headers.is_empty() {
             return Ok(json!({"signed_in": false, "liked": [], "playlists": []}));
         }
-        let (cached_liked, cached_playlists) = if refresh {
-            (None, None)
+        let cached_playlists = if refresh {
+            None
         } else {
             let cache = self.library_cache.lock().await;
-            (
-                cache
-                    .liked
-                    .as_ref()
-                    .filter(|(at, _)| at.elapsed() < LIBRARY_CACHE_TTL)
-                    .map(|(_, v)| v.clone()),
-                cache
-                    .playlists
-                    .as_ref()
-                    .filter(|(at, _)| at.elapsed() < LIBRARY_CACHE_TTL)
-                    .map(|(_, v)| v.clone()),
-            )
+            cache
+                .playlists
+                .as_ref()
+                .filter(|(at, _)| at.elapsed() < LIBRARY_CACHE_TTL)
+                .map(|(_, v)| v.clone())
         };
 
-        let liked_fut = async {
-            match cached_liked {
-                Some(v) => Ok(v),
-                None => self.fetch_liked_tracks(headers.clone()).await,
-            }
-        };
+        let liked_fut = self.ensure_liked_tracks(headers.clone(), refresh);
         let playlists_fut = async {
             match cached_playlists {
                 Some(v) => Ok(v),
@@ -2081,21 +2695,11 @@ impl Youtube {
         }
 
         let mut error = String::new();
-        let liked = match liked_res {
-            Ok(v) => {
-                {
-                    let mut st = self.state.lock().unwrap();
-                    st.liked_ids = v.iter().map(|t| t.id.clone()).collect();
-                    st.liked_loaded = true;
-                    self.wake.notify_one();
-                }
-                let mut cache = self.library_cache.lock().await;
-                cache.liked = Some((Instant::now(), v.clone()));
-                v
-            }
+        let (mut liked, mut liked_sync) = match liked_res {
+            Ok((v, sync)) => (v, sync),
             Err(e) => {
                 error = e;
-                Vec::new()
+                (Vec::new(), SyncState::Idle)
             }
         };
         let playlists = match playlists_res {
@@ -2114,12 +2718,25 @@ impl Youtube {
         if !error.is_empty() && liked.is_empty() && playlists.is_empty() {
             return Err(error);
         }
-        let liked_total = liked.len();
+        if liked_sync == SyncState::Growing {
+            if offset == 0 && liked.len() < limit.clamp(1, 50) {
+                (liked, liked_sync) = self
+                    .wait_liked_for_page(0, limit, Duration::from_secs(3))
+                    .await;
+            } else if offset > 0 && offset >= liked.len() {
+                (liked, liked_sync) = self
+                    .wait_liked_for_page(offset, limit, Duration::from_secs(15))
+                    .await;
+            }
+        }
+        let liked_loading = liked_sync != SyncState::Idle;
+        let liked_total = reported_total(liked.len(), liked_sync);
         let liked = liked.into_iter().skip(offset).take(limit.max(1)).collect::<Vec<_>>();
         let mut out = json!({
             "signed_in": true,
             "liked": liked,
             "liked_total": liked_total,
+            "liked_loading": liked_loading,
             "playlists": playlists
         });
         if !error.is_empty() {
@@ -2128,32 +2745,201 @@ impl Youtube {
         Ok(out)
     }
 
-    async fn load_playlist_items(&self, id: &str, refresh: bool) -> Result<Vec<Track>, String> {
+    fn spawn_playlist_continuation(
+        self: &Arc<Self>,
+        id: String,
+        headers: HeaderMap,
+        my_gen: u64,
+        first_next: String,
+        mut seen: HashSet<String>,
+    ) {
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut token = first_next;
+            let mut visited = HashSet::new();
+            visited.insert(token.clone());
+            let mut pages = 1usize;
+            while pages < MAX_CONTINUATION_PAGES && !me.closed.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                {
+                    let cache = me.library_cache.lock().await;
+                    if cache.playlist_gen.get(&id).copied() != Some(my_gen) {
+                        me.playlist_notify.notify_waiters();
+                        return;
+                    }
+                }
+                let page = match me
+                    .fetch_browse_page_with_retry(&id, Some(&token), &headers, &mut seen)
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(err) => {
+                        log::warn!("YouTube: догрузка плейлиста {id} остановилась на стр. {} ({err})", pages + 1);
+                        break;
+                    }
+                };
+                pages += 1;
+                {
+                    let mut cache = me.library_cache.lock().await;
+                    if cache.playlist_gen.get(&id).copied() != Some(my_gen) {
+                        me.playlist_notify.notify_waiters();
+                        return;
+                    }
+                    if !page.tracks.is_empty()
+                        && let Some((at, list)) = cache.items.get_mut(&id)
+                    {
+                        list.extend(page.tracks);
+                        *at = Instant::now();
+                    }
+                    if page.next.is_none() {
+                        cache.playlist_sync.remove(&id);
+                    }
+                }
+                me.playlist_notify.notify_waiters();
+                let Some(next) = page.next else {
+                    return;
+                };
+                if !visited.insert(next.clone()) {
+                    break;
+                }
+                token = next;
+            }
+            let mut cache = me.library_cache.lock().await;
+            if cache.playlist_gen.get(&id).copied() == Some(my_gen) {
+                cache.playlist_sync.remove(&id);
+            }
+            drop(cache);
+            me.playlist_notify.notify_waiters();
+        });
+    }
+
+    async fn wait_playlist_for_page(
+        &self,
+        id: &str,
+        offset: usize,
+        limit: usize,
+        max_wait: Duration,
+    ) -> (Vec<Track>, SyncState) {
+        let deadline = tokio::time::Instant::now() + max_wait;
+        let target = if offset == 0 {
+            limit.clamp(1, 50)
+        } else {
+            offset.saturating_add(1)
+        };
+        loop {
+            let notified = self.playlist_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let cache = self.library_cache.lock().await;
+                let sync = cache.playlist_sync.get(id).copied().unwrap_or(SyncState::Idle);
+                let tracks = cache
+                    .items
+                    .get(id)
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default();
+                if sync != SyncState::Growing || tracks.len() >= target {
+                    return (tracks, sync);
+                }
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                let cache = self.library_cache.lock().await;
+                let sync = cache.playlist_sync.get(id).copied().unwrap_or(SyncState::Idle);
+                let tracks = cache
+                    .items
+                    .get(id)
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default();
+                return (tracks, sync);
+            }
+        }
+    }
+
+    async fn load_playlist_items(
+        self: &Arc<Self>,
+        id: &str,
+        refresh: bool,
+    ) -> Result<(Vec<Track>, SyncState), String> {
         let id = normalize_playlist_id(id)
             .ok_or("Неверный ID плейлиста YouTube")?;
         if !refresh {
             let cache = self.library_cache.lock().await;
+            let sync = cache.playlist_sync.get(&id).copied().unwrap_or(SyncState::Idle);
             if let Some((at, tracks)) = cache.items.get(&id)
-                && at.elapsed() < LIBRARY_CACHE_TTL
+                && (at.elapsed() < LIBRARY_CACHE_TTL || sync != SyncState::Idle)
             {
-                return Ok(tracks.clone());
+                return Ok((tracks.clone(), sync));
+            }
+        }
+        let _init = self.playlist_init_lock.lock().await;
+        {
+            let cache = self.library_cache.lock().await;
+            let sync = cache.playlist_sync.get(&id).copied().unwrap_or(SyncState::Idle);
+            if let Some((at, tracks)) = cache.items.get(&id) {
+                if !refresh && (at.elapsed() < LIBRARY_CACHE_TTL || sync != SyncState::Idle) {
+                    return Ok((tracks.clone(), sync));
+                }
+                if refresh && sync == SyncState::Growing {
+                    return Ok((tracks.clone(), sync));
+                }
             }
         }
         let headers = self.auth_headers().await.unwrap_or_default();
-        let tracks = tokio::time::timeout(
-            LIBRARY_FETCH_TIMEOUT,
-            self.remote.playlist_tracks(&id, headers),
+        let my_gen = {
+            let mut cache = self.library_cache.lock().await;
+            let next_gen = cache.playlist_gen.get(&id).copied().unwrap_or(0).wrapping_add(1);
+            cache.playlist_gen.insert(id.clone(), next_gen);
+            cache.playlist_sync.insert(id.clone(), SyncState::Growing);
+            next_gen
+        };
+        let mut seen = HashSet::new();
+        let page1 = match tokio::time::timeout(
+            PAGE_FETCH_TIMEOUT,
+            self.remote.playlist_first_page(&id, &headers, &mut seen),
         )
         .await
-        .map_err(|_| "YouTube не успел загрузить все страницы плейлиста")??;
-        let mut cache = self.library_cache.lock().await;
-        if cache.items.len() >= 24 {
-            cache.items.clear();
+        {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => {
+                let mut cache = self.library_cache.lock().await;
+                if cache.playlist_gen.get(&id).copied() == Some(my_gen) {
+                    cache.playlist_sync.remove(&id);
+                }
+                drop(cache);
+                self.playlist_notify.notify_waiters();
+                return Err(e);
+            }
+            Err(_) => {
+                let mut cache = self.library_cache.lock().await;
+                if cache.playlist_gen.get(&id).copied() == Some(my_gen) {
+                    cache.playlist_sync.remove(&id);
+                }
+                drop(cache);
+                self.playlist_notify.notify_waiters();
+                return Err("YouTube не успел загрузить первую страницу плейлиста".into());
+            }
+        };
+        let tracks = page1.tracks;
+        let sync = if page1.next.is_some() {
+            SyncState::Growing
+        } else {
+            SyncState::Idle
+        };
+        {
+            let mut cache = self.library_cache.lock().await;
+            if cache.items.len() >= 24 && !cache.items.contains_key(&id) {
+                cache.items.clear();
+            }
+            cache.items.insert(id.clone(), (Instant::now(), tracks.clone()));
+            if sync == SyncState::Idle && cache.playlist_gen.get(&id).copied() == Some(my_gen) {
+                cache.playlist_sync.remove(&id);
+            }
         }
-        cache
-            .items
-            .insert(id, (Instant::now(), tracks.clone()));
-        Ok(tracks)
+        if let Some(next_token) = page1.next {
+            self.spawn_playlist_continuation(id, headers, my_gen, next_token, seen);
+        }
+        self.playlist_notify.notify_waiters();
+        Ok((tracks, sync))
     }
 
     /// Ядро до 0.11.3 не листает списки и `limit` не передаёт: ему отдаём сразу всё, как раньше.
@@ -2165,40 +2951,13 @@ impl Youtube {
         tracks.into_iter().skip(offset).take(limit.max(1)).collect()
     }
 
-    async fn fetch_liked_tracks(&self, headers: HeaderMap) -> Result<Vec<Track>, String> {
-        tokio::time::timeout(LIBRARY_FETCH_TIMEOUT, self.remote.liked_tracks(headers))
-            .await
-            .map_err(|_| "YouTube не успел загрузить все страницы лайков")?
-    }
-
     async fn play_liked_op(self: &Arc<Self>, args: &Value) -> Result<Value, String> {
         let lock = self.request.lock().await;
         let headers = self.auth_headers().await?;
         if headers.is_empty() {
             return Err("Чтобы слушать лайки, войдите в аккаунт YouTube в настройках.".into());
         }
-        let cached = {
-            let cache = self.library_cache.lock().await;
-            cache
-                .liked
-                .as_ref()
-                .filter(|(at, _)| at.elapsed() < LIBRARY_CACHE_TTL)
-                .map(|(_, v)| v.clone())
-        };
-        let tracks = match cached {
-            Some(v) => v,
-            None => {
-                let fresh = self.fetch_liked_tracks(headers).await?;
-                {
-                    let mut st = self.state.lock().unwrap();
-                    st.liked_ids = fresh.iter().map(|t| t.id.clone()).collect();
-                    st.liked_loaded = true;
-                    self.wake.notify_one();
-                }
-                self.library_cache.lock().await.liked = Some((Instant::now(), fresh.clone()));
-                fresh
-            }
-        };
+        let (tracks, _) = self.ensure_liked_tracks(headers, false).await?;
         if tracks.is_empty() {
             return Err("В аккаунте YouTube пока нет понравившихся видео".into());
         }
@@ -2206,6 +2965,10 @@ impl Youtube {
         let shuffle = args["shuffle"] == true;
         let queue = args["queue"] == true;
         let (started, count) = self.play_track_list(lock, tracks, index, shuffle, queue, None).await?;
+        if !queue {
+            let play_gen = self.state.lock().unwrap().generation;
+            self.library_cache.lock().await.liked_follow_gen = Some(play_gen);
+        }
         Ok(json!({"track": started, "count": count}))
     }
 
@@ -2222,7 +2985,7 @@ impl Youtube {
             .unwrap_or_default();
 
         if !id.is_empty() {
-            let tracks = self.load_playlist_items(&id, false).await?;
+            let (tracks, _) = self.load_playlist_items(&id, false).await?;
             if tracks.is_empty() {
                 return Err("Плейлист пуст или недоступен".into());
             }
@@ -2267,7 +3030,7 @@ impl Youtube {
                 },
             };
             if let Some(matched) = match_saved_playlist(&saved, &raw_query).cloned() {
-                if let Ok(tracks) = self.load_playlist_items(&matched.id, false).await
+                if let Ok((tracks, _)) = self.load_playlist_items(&matched.id, false).await
                     && !tracks.is_empty()
                 {
                     let (started, count) = self
@@ -2284,7 +3047,7 @@ impl Youtube {
 
         if let Ok(found) = self.remote.search_playlists(&raw_query, HeaderMap::new()).await {
             for pl in found.into_iter().take(3) {
-                if let Ok(tracks) = self.load_playlist_items(&pl.id, false).await
+                if let Ok((tracks, _)) = self.load_playlist_items(&pl.id, false).await
                     && !tracks.is_empty()
                 {
                     let (started, count) = self
@@ -2376,7 +3139,7 @@ impl Youtube {
         Ok((started, total))
     }
 
-    async fn ensure_liked_loaded(&self) {
+    async fn ensure_liked_loaded(self: &Arc<Self>) {
         if self.state.lock().unwrap().liked_loaded {
             return;
         }
@@ -2386,27 +3149,7 @@ impl Youtube {
         if headers.is_empty() {
             return;
         }
-        let cached = {
-            let cache = self.library_cache.lock().await;
-            cache
-                .liked
-                .as_ref()
-                .filter(|(at, _)| at.elapsed() < LIBRARY_CACHE_TTL)
-                .map(|(_, v)| v.clone())
-        };
-        let tracks = match cached {
-            Some(v) => Ok(v),
-            None => self.fetch_liked_tracks(headers).await,
-        };
-        if let Ok(tracks) = tracks {
-            {
-                let mut st = self.state.lock().unwrap();
-                st.liked_ids = tracks.iter().map(|t| t.id.clone()).collect();
-                st.liked_loaded = true;
-                self.wake.notify_one();
-            }
-            self.library_cache.lock().await.liked = Some((Instant::now(), tracks));
-        }
+        let _ = self.ensure_liked_tracks(headers, false).await;
     }
 
     fn resolve_rating_target(&self, args: &Value) -> Result<(String, bool, bool), String> {
@@ -2428,7 +3171,7 @@ impl Youtube {
         }
     }
 
-    async fn like_op(&self, args: &Value) -> Result<Value, String> {
+    async fn like_op(self: &Arc<Self>, args: &Value) -> Result<Value, String> {
         let (id, _, _) = self.resolve_rating_target(args)?;
         let headers = self.auth_headers().await?;
         if headers.is_empty() {
@@ -2487,9 +3230,20 @@ impl Youtube {
         {
             let mut cache = self.library_cache.lock().await;
             if liked {
-                cache.liked = None;
-            } else if let Some((_, list)) = cache.liked.as_mut() {
+                if let Some((at, list)) = cache.liked.as_mut() {
+                    list.retain(|t| t.id != id);
+                    list.insert(0, track.clone());
+                    *at = Instant::now();
+                }
+            } else if let Some((at, list)) = cache.liked.as_mut() {
                 list.retain(|t| t.id != id);
+                *at = Instant::now();
+            }
+            if let Some((_, list)) = cache.liked.as_ref() {
+                let my_gen = cache.liked_gen;
+                let snap = list.clone();
+                drop(cache);
+                self.save_liked_disk_cache_if_gen(my_gen, &snap).await;
             }
         }
         Ok(json!({"id": id, "liked": liked, "track": track}))
@@ -2512,6 +3266,10 @@ impl Youtube {
             if let Some((at, list)) = cache.liked.as_mut() {
                 list.retain(|t| t.id != id);
                 *at = Instant::now();
+                let snap = list.clone();
+                let my_gen = cache.liked_gen;
+                drop(cache);
+                self.save_liked_disk_cache_if_gen(my_gen, &snap).await;
             }
         }
         if is_current && was_playing {
@@ -3532,6 +4290,102 @@ mod tests {
             should_retry_playback(true, false, true, 3, "TVHTML5", "403 Forbidden"),
             (false, false)
         );
+    }
+
+    #[test]
+    fn liked_disk_cache_round_trip() {
+        let dir = std::env::temp_dir().join(format!(
+            "yt-liked-cache-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let yt = Youtube::new(Host::new(
+            Arc::new(|_, _| Box::pin(async { Ok(Value::Null) })),
+            dir.clone(),
+        ));
+        assert!(yt.load_liked_disk_cache().is_none());
+        let sample = vec![
+            Track { id: "dQw4w9WgXcQ".into(), title: "Track 1".into(), author: "Artist 1".into() },
+            Track { id: "9bZkp7q19f0".into(), title: "Track 2".into(), author: "Artist 2".into() },
+        ];
+        yt.save_liked_disk_cache(&sample);
+        let loaded = yt.load_liked_disk_cache().expect("cached liked tracks");
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].id, "dQw4w9WgXcQ");
+        assert_eq!(loaded[1].title, "Track 2");
+        yt.remove_liked_disk_cache();
+        assert!(yt.load_liked_disk_cache().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stale_liked_fetch_does_not_write_disk_cache_after_clear() {
+        let dir = std::env::temp_dir().join(format!("yt_liked_race_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let host = Host::new(
+            Arc::new(|_, _| Box::pin(async { Ok(Value::Null) })),
+            dir.clone(),
+        );
+        let yt = Arc::new(Youtube::new(host));
+        let old_gen = yt.library_cache.lock().await.liked_gen;
+        yt.clear_liked_cache_and_disk().await;
+        let sample = vec![Track {
+            id: "dQw4w9WgXcQ".into(),
+            title: "Old account track".into(),
+            author: "Artist".into(),
+        }];
+        yt.save_liked_disk_cache_if_gen(old_gen, &sample).await;
+        assert!(yt.load_liked_disk_cache().is_none());
+        let current_gen = yt.library_cache.lock().await.liked_gen;
+        yt.save_liked_disk_cache_if_gen(current_gen, &sample).await;
+        assert_eq!(yt.load_liked_disk_cache().map(|v| v.len()), Some(1));
+        yt.clear_liked_cache_and_disk().await;
+        assert!(yt.load_liked_disk_cache().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_tracks_front_preserves_tail_and_deduplicates() {
+        let t = |id: &str| Track { id: id.into(), title: id.into(), author: String::new() };
+        let merged = merge_tracks_front(vec![t("new1"), t("a"), t("b")], &[t("a"), t("c"), t("d")]);
+        let ids: Vec<&str> = merged.iter().map(|x| x.id.as_str()).collect();
+        assert_eq!(ids, vec!["new1", "a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn reported_total_signals_more_only_while_growing() {
+        assert_eq!(reported_total(15, SyncState::Growing), 16);
+        assert_eq!(reported_total(1810, SyncState::Refreshing), 1810);
+        assert_eq!(reported_total(1810, SyncState::Idle), 1810);
+    }
+
+    #[test]
+    fn append_to_followed_queue_caps_at_100() {
+        let dir = std::env::temp_dir().join(format!(
+            "yt-queue-cap-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let yt = Youtube::new(Host::new(
+            Arc::new(|_, _| Box::pin(async { Ok(Value::Null) })),
+            dir,
+        ));
+        {
+            let mut st = yt.state.lock().unwrap();
+            st.generation = 7;
+            st.playlist = true;
+            st.track = Track { id: "t0".into(), ..Default::default() };
+        }
+        let batch: Vec<Track> = (1..=150)
+            .map(|i| Track { id: format!("t{i}"), ..Default::default() })
+            .collect();
+        yt.append_to_followed_queue(Some(7), &batch);
+        assert_eq!(yt.state.lock().unwrap().queue.len(), 100);
     }
 }
 

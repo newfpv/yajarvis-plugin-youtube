@@ -962,6 +962,54 @@ impl Remote {
         Ok(Vec::new())
     }
 
+    pub async fn browse_playlist_page(
+        &self,
+        playlist_id: &str,
+        token: Option<&str>,
+        headers: &HeaderMap,
+        seen: &mut HashSet<String>,
+    ) -> Result<PlaylistPage, String> {
+        let browse_id = if playlist_id.starts_with("FE") || playlist_id.starts_with("VL") {
+            playlist_id.to_owned()
+        } else {
+            format!("VL{playlist_id}")
+        };
+        let body = match token {
+            Some(token) => json!({"continuation": token}),
+            None => json!({"browseId": browse_id}),
+        };
+        let page = self.browse_request(body, headers.clone()).await?;
+        let mut tracks = Vec::new();
+        let next = append_browse_playlist_tracks(&page, &mut tracks, seen);
+        Ok(PlaylistPage { tracks, next })
+    }
+
+    pub async fn playlist_first_page(
+        &self,
+        playlist_id: &str,
+        headers: &HeaderMap,
+        seen: &mut HashSet<String>,
+    ) -> Result<PlaylistPage, String> {
+        let playlist_id = normalize_playlist_id(playlist_id)
+            .ok_or("Неверный ID плейлиста YouTube")?;
+        let browse = self
+            .browse_playlist_page(&playlist_id, None, headers, seen)
+            .await;
+        if !has_bearer(headers)
+            || matches!(playlist_id.as_str(), "LM" | "LL")
+            || browse.as_ref().is_ok_and(|p| !p.tracks.is_empty())
+            || browse.as_ref().is_err_and(|e| e.contains("войти заново"))
+        {
+            return browse;
+        }
+        match self.data_api_playlist_items(&playlist_id, headers).await {
+            Ok(tracks) if !tracks.is_empty() => Ok(PlaylistPage { tracks, next: None }),
+            Err(e) if e.contains("войти заново") => Err(e),
+            _ => browse,
+        }
+    }
+
+    #[allow(dead_code)]
     async fn browse_playlist_tracks(
         &self,
         playlist_id: &str,
@@ -985,6 +1033,7 @@ impl Remote {
         .await
     }
 
+    #[allow(dead_code)]
     pub async fn playlist_tracks(
         &self,
         playlist_id: &str,
@@ -1007,6 +1056,7 @@ impl Remote {
         }
     }
 
+    #[allow(dead_code)]
     pub async fn liked_tracks(&self, headers: HeaderMap) -> Result<Vec<Track>, String> {
         if headers.is_empty() {
             return Err("Войдите в аккаунт YouTube в настройках".into());
@@ -1416,6 +1466,11 @@ fn shorts_label(title: &str, author: &str) -> bool {
         || author.ends_with("_shorts") || author.ends_with(" shorts")
 }
 
+pub struct PlaylistPage {
+    pub tracks: Vec<Track>,
+    pub next: Option<String>,
+}
+
 async fn collect_playlist_pages<Fut>(
     mut fetch: impl FnMut(Option<String>) -> Fut,
     mut append: impl FnMut(&Value, &mut Vec<Track>, &mut HashSet<String>) -> Option<String>,
@@ -1428,11 +1483,22 @@ where
     let mut visited = HashSet::new();
     let mut token = None;
     loop {
-        let page = fetch(token).await?;
+        let page = match fetch(token).await {
+            Ok(page) => page,
+            Err(err) if !tracks.is_empty() && !err.contains("войти заново") => {
+                log::warn!("YouTube: обрыв догрузки страниц плейлиста ({err}), сохранено {} треков", tracks.len());
+                return Ok(tracks);
+            }
+            Err(err) => return Err(err),
+        };
         let Some(next) = append(&page, &mut tracks, &mut seen) else {
             return Ok(tracks);
         };
         if !visited.insert(next.clone()) {
+            if !tracks.is_empty() {
+                log::warn!("YouTube: повтор страницы плейлиста, сохранено {} треков", tracks.len());
+                return Ok(tracks);
+            }
             return Err("YouTube повторил страницу плейлиста".into());
         }
         token = Some(next);
@@ -4398,5 +4464,36 @@ mod tests {
 
         let sugg = remote.suggest("зима в сердце").await.unwrap();
         assert!(!sugg.is_empty());
+    }
+
+    #[tokio::test]
+    async fn collect_playlist_pages_keeps_partial_on_error() {
+        let mut calls = 0usize;
+        let tracks = collect_playlist_pages(
+            |token| {
+                calls += 1;
+                async move {
+                    if token.is_none() {
+                        Ok(json!({"page": 1}))
+                    } else {
+                        Err("simulated timeout on page 2".to_string())
+                    }
+                }
+            },
+            |_page, out, seen| {
+                seen.insert("dQw4w9WgXcQ".into());
+                out.push(Track {
+                    id: "dQw4w9WgXcQ".into(),
+                    title: "First".into(),
+                    author: "Artist".into(),
+                });
+                Some("tok2".into())
+            },
+        )
+        .await
+        .expect("should keep page 1 tracks on page 2 error");
+        assert_eq!(calls, 2);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].id, "dQw4w9WgXcQ");
     }
 }
