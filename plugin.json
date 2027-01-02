@@ -5,14 +5,20 @@
   "description": "Поиск и воспроизведение YouTube, очередь, история, лайки, плейлисты, вход в аккаунт и пропуск рекламы через SponsorBlock.",
   "kind": "rust",
   "main": "plugin",
-  "api": 1,
+  "api": 2,
   "category": "media",
   "icon": "music",
   "provides": [
     "youtube"
   ],
+  "permissions": [
+    "music.pcm",
+    "network",
+    "system.volume",
+    "system.source"
+  ],
   "author": "YaJarvis",
-  "min_core": "0.10.0",
+  "min_core": "0.11.10",
   "homepage": "https://github.com/newfpv/yajarvis-plugin-youtube",
   "settings": [
     {
@@ -132,6 +138,50 @@
       "section": "Дополнительно (SponsorBlock)",
       "hint": "Базовый URL API без параметров и слэша в конце (по умолчанию https://sponsor.ajay.app).",
       "default": "https://sponsor.ajay.app"
+    },
+    {
+      "key": "cast_enabled",
+      "label": "Включить приёмник кастинга YouTube Music",
+      "type": "bool",
+      "section": "Кастинг",
+      "hint": "Запускает DIAL (HTTP :8008), SSDP (:1900) и Lounge-приёмник для трансляции из Android YouTube Music. По умолчанию выключено; при выключении порты не открываются.",
+      "default": false
+    },
+    {
+      "key": "cast_name",
+      "label": "Имя устройства в сети",
+      "type": "text",
+      "section": "Кастинг",
+      "hint": "От 1 до 63 символов без переводов строк и управляющих символов. Видно телефону в списке устройств.",
+      "default": "YaJarvis YouTube"
+    },
+    {
+      "key": "cast_port",
+      "label": "HTTP-порт DIAL",
+      "type": "number",
+      "section": "Кастинг",
+      "hint": "Порт 1024–65535 для DIAL-сервера (по умолчанию 8008). Новый порт применяется сразу после сохранения настроек: DIAL/SSDP/Lounge перебинживаются автоматически.",
+      "default": 8008,
+      "min": 1024,
+      "max": 65535,
+      "step": 1
+    },
+    {
+      "key": "cast_grace_sec",
+      "label": "Пауза после ухода отправителя, с",
+      "type": "number",
+      "section": "Кастинг",
+      "hint": "Через сколько секунд после отключения телефона поставить воспроизведение на паузу (0–3600). 0 отключает паузу.",
+      "default": 20,
+      "min": 0,
+      "max": 3600,
+      "step": 1
+    }
+  ],
+  "actions": [
+    {
+      "id": "status",
+      "label": "Состояние кастинга"
     }
   ]
 }
