@@ -1,9 +1,12 @@
 mod account;
+mod cast;
 mod media;
 mod player_script;
 mod remote;
 mod uncensored;
 pub mod sponsorblock;
+pub use cast::{CAST_SOURCE_CAPABILITIES, CAST_SOURCE_ID, CAST_SOURCE_KIND, CAST_VOLUME_ORIGIN, CastConfig, CastManager, CastPhase, CastPlayer, CastPlayerState, CastSession, CastState, CastStore, GetVolumeFn, PairingFn, SetVolumeFn};
+use cast::{CastPhase as PlayerPhase, CastPlayerState as PlayerState};
 
 use account::{Account, COOKIES};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -17,7 +20,7 @@ use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     io::{Read, Write},
     sync::{
         Arc, Mutex,
@@ -36,6 +39,12 @@ const LIBRARY_CACHE_TTL: Duration = Duration::from_secs(300);
 // Per-page timeout for chunked/background playlist pagination.
 const PAGE_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_CONTINUATION_PAGES: usize = 200;
+const CAST_META_CAP: usize = 512;
+const CAST_TITLE_MAX: usize = 512;
+const CAST_AUTHOR_MAX: usize = 256;
+const CAST_EMBED_CONCURRENCY: usize = 6;
+const CAST_EMBED_MAX: usize = 60;
+const CAST_EMBED_BUDGET: Duration = Duration::from_millis(1500);
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 enum SyncState {
@@ -411,9 +420,11 @@ pub struct Youtube {
     host: Arc<Host>,
     account: Arc<Account>,
     remote: Arc<Remote>,
+    cast: Arc<CastManager>,
     uncensored: uncensored::Uncensored,
     sponsorblock: Arc<sponsorblock::SponsorBlock>,
     state: Mutex<State>,
+    cast_meta: Mutex<HashMap<String, (String, String)>>,
     ready: OnceCell<()>,
     request: AsyncMutex<()>,
     shorts_refill: AsyncMutex<()>,
@@ -432,9 +443,11 @@ pub struct Youtube {
 
 impl Youtube {
     pub fn new(host: Host) -> Self {
+        let cast = CastManager::new_with_services(host.data.clone(), host.services.clone());
         let host = Arc::new(host);
         Self {
             remote: Arc::new(Remote::new(host.clone())),
+            cast,
             uncensored: uncensored::Uncensored::new(&host.data),
             account: Arc::new(Account::new(host.clone())),
             sponsorblock: Arc::new(sponsorblock::SponsorBlock::new(
@@ -443,6 +456,7 @@ impl Youtube {
             )),
             host,
             state: Mutex::default(),
+            cast_meta: Mutex::default(),
             ready: OnceCell::default(),
             request: AsyncMutex::default(),
             shorts_refill: AsyncMutex::default(),
@@ -464,6 +478,7 @@ impl Youtube {
         self.sponsorblock.configure(settings);
         self.music_first.store(settings.get("music_first").and_then(Value::as_bool).unwrap_or(false), Ordering::Release);
         self.uncensored_enabled.store(settings.get("uncensored_enabled").and_then(Value::as_bool).unwrap_or(false), Ordering::Release);
+        self.cast.configure(CastConfig::from_settings(settings));
     }
 
     async fn init(&self) -> Result<(), String> {
@@ -476,15 +491,18 @@ impl Youtube {
                         if path.exists() {
                             continue;
                         }
-                        let raw =
-                            (self.host.services)("legacy".into(), json!({"name":name})).await?;
-                        if let Some(encoded) = raw.as_str() {
-                            save(
-                                &path,
-                                &STANDARD
-                                    .decode(encoded)
-                                    .map_err(|_| "Повреждены данные YouTube")?,
-                            )?;
+                        match (self.host.services)("legacy".into(), json!({"name":name})).await {
+                            Ok(raw) => {
+                                if let Some(encoded) = raw.as_str() {
+                                    save(
+                                        &path,
+                                        &STANDARD
+                                            .decode(encoded)
+                                            .map_err(|_| "Повреждены данные YouTube")?,
+                                    )?;
+                                }
+                            }
+                            Err(error) => log::debug!("YouTube: нет legacy-данных ({error})"),
                         }
                     }
                     save(&marker, b"rust\n")?;
@@ -507,6 +525,8 @@ impl Youtube {
     }
 
     pub fn watch(self: &Arc<Self>) {
+        self.cast
+            .set_player(Arc::new(cast::YoutubePlayer(Arc::downgrade(self))));
         let warm_weak = Arc::downgrade(self);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(10)).await;
@@ -560,10 +580,267 @@ impl Youtube {
         true.into()
     }
 
+    pub fn cast_status(&self) -> Value {
+        self.cast.status()
+    }
+
+    pub fn panel_action(&self, action: &str) -> Value {
+        match action {
+            "status" => json!({"message": self.cast.panel_message()}),
+            _ => json!({"message": "Неизвестное действие"}),
+        }
+    }
+
+    /// Остановить cast-серверы (DIAL/SSDP/Lounge) и снять источник `system.source`.
+    /// Плеер/воспроизведение не трогает — для плеера есть `cast_stop_playback`.
+    pub async fn cast_stop(&self) {
+        self.cast.stop_and_wait().await;
+        self.cast.release_source_best_effort().await;
+    }
+
+    /// События ядра (`volume.changed`, `source.preempt`, `source.changed`,
+    /// `net.changed`). Неизвестные методы игнорируются.
+    pub async fn handle_event(&self, method: &str, params: &Value) -> Value {
+        match method {
+            "volume.changed" => self.cast.handle_volume_changed(params),
+            "source.preempt" => self.cast.handle_preempt(params).await,
+            "source.changed" => {
+                let source = &params["source"];
+                if source["id"].as_str() == Some(CAST_SOURCE_ID) {
+                    let reason = params["reason"].as_str().unwrap_or("");
+                    let preempted = source["preempted"].as_str().unwrap_or("");
+                    log::debug!(
+                        "YouTube cast: source.changed reason={} preempted={}",
+                        cast::sanitize_text(reason, 32),
+                        cast::sanitize_text(preempted, 32)
+                    );
+                }
+            }
+            "net.changed" => self.cast.handle_net_changed(params),
+            _ => {}
+        }
+        Value::Null
+    }
+
+    pub fn cast(&self) -> Arc<CastManager> {
+        self.cast.clone()
+    }
+
+    pub(crate) fn cast_player_state(&self) -> PlayerState {
+        let state = self.state.lock().unwrap();
+        let phase = match state.phase {
+            Phase::Idle => PlayerPhase::Idle,
+            Phase::Loading => PlayerPhase::Loading,
+            Phase::Buffering => PlayerPhase::Buffering,
+            Phase::Playing => PlayerPhase::Playing,
+            Phase::Paused => PlayerPhase::Paused,
+        };
+        PlayerState {
+            phase,
+            track_id: state.track.id.clone(),
+            title: state.track.title.clone(),
+            author: state.track.author.clone(),
+            pos: state.pos,
+            dur: state.dur(),
+            queue_len: state.queue.len(),
+            played_len: state.played.len(),
+            index: if state.phase == Phase::Idle {
+                None
+            } else {
+                Some(state.played.len())
+            },
+        }
+    }
+
+    pub(crate) fn cast_play_layout(
+        tracks: &[Track],
+        index: usize,
+    ) -> Result<(VecDeque<Track>, Track, VecDeque<Track>), String> {
+        if tracks.is_empty() {
+            return Err("В списке нет доступных треков".into());
+        }
+        if index >= tracks.len() {
+            return Err("Трек не найден в списке".into());
+        }
+        let played: VecDeque<Track> = tracks[..index].iter().cloned().collect();
+        let mut rest: Vec<Track> = tracks[index..].to_vec();
+        rest.truncate(100);
+        let first = rest.remove(0);
+        Ok((played, first, rest.into()))
+    }
+
+    pub(crate) async fn cast_play(
+        self: &Arc<Self>,
+        tracks: Vec<Track>,
+        index: usize,
+        offset_secs: f64,
+    ) -> Result<(), String> {
+        let lock = self.request.lock().await;
+        let (played, first, queue) = Self::cast_play_layout(&tracks, index)?;
+        self.state.lock().unwrap().remember_previous();
+        let (_, generation) = self.halt(false).await;
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.generation == generation {
+                state.personal = false;
+                state.related.clear();
+                state.playlist = true;
+                state.shorts = None;
+                state.played = played;
+                state.queue = queue;
+            }
+        }
+        let finished = self.launch(
+            generation,
+            vec![first],
+            offset_secs.max(0.0),
+            None,
+            false,
+            false,
+            false,
+        );
+        drop(lock);
+        finished.await.map_err(|_| "Воспроизведение отменено".to_string())??;
+        Ok(())
+    }
+
+    pub(crate) fn cast_update_queue(&self, tracks: Vec<Track>) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        let current = state.track.id.clone();
+        if let Some(index) = tracks.iter().position(|track| track.id == current) {
+            state.played = tracks[..index].iter().cloned().collect();
+            state.queue = tracks[index + 1..].iter().cloned().collect();
+            self.wake.notify_one();
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn cast_pause(&self) -> Result<(), String> {
+        self.halt(true).await;
+        Ok(())
+    }
+
+    pub(crate) async fn cast_resume(self: &Arc<Self>) -> Result<(), String> {
+        self.change_position("resume", &json!({"abs": false, "delta": 0.0}))
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn cast_stop_playback(&self) -> Result<(), String> {
+        self.halt(false).await;
+        Ok(())
+    }
+
+    pub(crate) async fn cast_next(self: &Arc<Self>) -> Result<(), String> {
+        self.launch_query("next", &Value::Null).await.map(|_| ())
+    }
+
+    pub(crate) async fn cast_prev(self: &Arc<Self>) -> Result<(), String> {
+        self.launch_query("prev", &Value::Null).await.map(|_| ())
+    }
+
+    pub(crate) async fn cast_seek(self: &Arc<Self>, secs: f64) -> Result<(), String> {
+        self.change_position("seek", &json!({"abs": true, "delta": secs}))
+            .await
+            .map(|_| ())
+    }
+
+    fn remember_cast_meta(&self, id: &str, title: &str, author: &str) {
+        let title: String = title.trim().chars().take(CAST_TITLE_MAX).collect();
+        let author: String = author.trim().chars().take(CAST_AUTHOR_MAX).collect();
+        if title.is_empty() || title == id {
+            return;
+        }
+        let mut cache = self.cast_meta.lock().unwrap();
+        if cache.len() >= CAST_META_CAP && !cache.contains_key(id) {
+            cache.clear();
+        }
+        cache.insert(id.to_string(), (title, author));
+    }
+
+    /// Обогащает очередь cast метаданными: кэш → локальные данные → ограниченный oEmbed.
+    pub(crate) async fn cast_enrich_tracks(
+        self: &Arc<Self>,
+        mut tracks: Vec<Track>,
+    ) -> Vec<Track> {
+        let mut pending_remote: Vec<(usize, String)> = Vec::new();
+        for (index, track) in tracks.iter_mut().enumerate() {
+            let id = track.id.clone();
+            if !needs_title(track) && !track.author.trim().is_empty() {
+                continue;
+            }
+            if let Some((title, author)) = self.cast_meta.lock().unwrap().get(&id).cloned() {
+                apply_meta(track, &title, &author);
+            }
+            if needs_title(track) || track.author.trim().is_empty() {
+                if let Some(known) = self.lookup_known_track(&id).await {
+                    apply_meta(track, &known.title, &known.author);
+                    self.remember_cast_meta(&id, &known.title, &known.author);
+                }
+            }
+            if needs_title(track) || track.author.trim().is_empty() {
+                pending_remote.push((index, id));
+            }
+        }
+        pending_remote.truncate(CAST_EMBED_MAX);
+        if !pending_remote.is_empty() {
+            let mut results: Vec<(usize, Result<Track, String>)> = Vec::new();
+            let remote = self.remote.clone();
+            let work = async {
+                let mut set = tokio::task::JoinSet::new();
+                let mut pending = pending_remote.into_iter();
+                loop {
+                    while set.len() < CAST_EMBED_CONCURRENCY {
+                        let Some((index, id)) = pending.next() else {
+                            break;
+                        };
+                        let remote = remote.clone();
+                        set.spawn(async move {
+                            let result = remote.oembed(&id).await;
+                            (index, result)
+                        });
+                    }
+                    match set.join_next().await {
+                        Some(Ok(item)) => results.push(item),
+                        Some(Err(_)) => {}
+                        None => break,
+                    }
+                }
+            };
+            let _ = tokio::time::timeout(CAST_EMBED_BUDGET, work).await;
+            for (index, result) in results {
+                if let Ok(meta) = result
+                    && let Some(track) = tracks.get_mut(index)
+                {
+                    let title = meta.title.trim().to_string();
+                    let author = meta.author.trim().to_string();
+                    apply_meta(track, &title, &author);
+                    self.remember_cast_meta(&track.id, &title, &author);
+                }
+            }
+        }
+        let mut filled = 0usize;
+        for track in &mut tracks {
+            if track.title.trim().is_empty() {
+                track.title = track.id.clone();
+            }
+            if !needs_title(track) {
+                filled += 1;
+            }
+        }
+        log::debug!(
+            "YouTube cast: enriched {filled}/{} queue tracks",
+            tracks.len()
+        );
+        tracks
+    }
+
     pub async fn stop(&self) {
         self.closed.store(true, Ordering::Release);
         self.wake.notify_one();
         self.account.close();
+        self.cast.stop_and_wait().await;
+        self.cast.release_source_best_effort().await;
         self.halt(false).await;
         self.emit_state().await;
         self.host.close();
@@ -1845,6 +2122,23 @@ impl Youtube {
     }
 
     async fn command(self: &Arc<Self>, op: &str, args: &Value) -> Result<Value, String> {
+        if matches!(
+            op,
+            "play"
+                | "play_id"
+                | "queue_play"
+                | "next"
+                | "prev"
+                | "resume_saved"
+                | "play_liked"
+                | "play_playlist"
+                | "stop"
+                | "pause"
+                | "resume"
+                | "seek"
+        ) {
+            self.cast.on_local_command();
+        }
         match op {
             "state" => Ok(Value::Null),
             "shuffle" => {
@@ -3433,6 +3727,19 @@ fn needs_title(track: &Track) -> bool {
     t.is_empty() || t == track.id
 }
 
+/// Заполняет только пустые/placeholder-поля трека (title пустой или равен id, author пуст)
+/// и ограничивает длину title/author для кэша и `music.state`.
+pub(crate) fn apply_meta(track: &mut Track, title: &str, author: &str) {
+    let title: String = title.trim().chars().take(CAST_TITLE_MAX).collect();
+    if needs_title(track) && !title.is_empty() && title != track.id {
+        track.title = title;
+    }
+    let author: String = author.trim().chars().take(CAST_AUTHOR_MAX).collect();
+    if track.author.trim().is_empty() && !author.is_empty() {
+        track.author = author;
+    }
+}
+
 fn shuffle_tracks(tracks: &mut [Track]) {
     if tracks.len() < 2 {
         return;
@@ -4386,6 +4693,50 @@ mod tests {
             .collect();
         yt.append_to_followed_queue(Some(7), &batch);
         assert_eq!(yt.state.lock().unwrap().queue.len(), 100);
+    }
+
+    #[tokio::test]
+    async fn process_runtime_without_legacy_and_config_keeps_music_anonymous_paths() {
+        let data = std::env::temp_dir().join(format!(
+            "jarvis-yt-process-runtime-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let host = Host::new(
+            Arc::new(|method, _| {
+                Box::pin(async move {
+                    match method.as_str() {
+                        "legacy" => Err("Метод «legacy» недоступен плагину".into()),
+                        "config.get" => Err("Метод «config.get» недоступен плагину".into()),
+                        "config.set" => Err("Метод «config.set» недоступен плагину".into()),
+                        "network" => Err("Нет сети".into()),
+                        "music.state" | "music.play" => Ok(Value::Null),
+                        _ => Err(format!("Метод «{method}» недоступен плагину")),
+                    }
+                })
+            }),
+            data.clone(),
+        );
+        let yt = Arc::new(Youtube::new(host));
+        yt.init().await.unwrap();
+        assert!(data.join(".migrated").is_file());
+        assert_eq!(yt.command("state", &Value::Null).await.unwrap(), Value::Null);
+        let snapshot = yt.music(json!({"op": "snapshot"})).await.unwrap();
+        assert_eq!(snapshot["value"]["source"], "youtube");
+        assert_eq!(snapshot["state"]["playing"], false);
+        let account = yt.music(json!({"op": "account"})).await.unwrap();
+        assert_eq!(account["value"]["set"], false);
+        assert_eq!(account["value"]["account"]["signed_in"], false);
+        assert!(yt.account.headers(false).await.unwrap().is_empty());
+        assert!(!yt.account.is_signed_in().await);
+        let search = yt
+            .music(json!({"op": "search", "args": {"query": "dQw4w9WgXcQ"}}))
+            .await
+            .unwrap();
+        assert_eq!(search["value"]["items"][0]["ID"], "dQw4w9WgXcQ");
+        yt.stop().await;
+        let _ = std::fs::remove_dir_all(&data);
     }
 }
 

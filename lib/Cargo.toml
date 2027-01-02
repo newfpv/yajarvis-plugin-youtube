@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-jarvis-home-common = { git = "https://github.com/newfpv/YaJarvis", rev = "39354622904e103f2ba87820be292470f0109ea9" }
+jarvis-home-common = { git = "https://github.com/newfpv/YaJarvis", rev = "31e0d027e1f482fbe67bbd6bea95652d6b9d7d52" }
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

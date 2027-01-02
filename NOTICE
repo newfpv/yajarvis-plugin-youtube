@@ -1,0 +1,40 @@
+Third-party notices
+===================
+
+This repository is distributed under the MIT License (see LICENSE).
+
+The optional YouTube Music cast receiver (DIAL/SSDP + Lounge session) is a Rust
+reimplementation of protocol logic and message formats from the `ytm-alice`
+project (https://github.com/SPAWNRYS-ban/ytm-alice, v0.7.8, commit
+`94f0b00c6f41502707c4013bb3e3b2d5ede089fa`, `source/cast.go`), licensed under
+the MIT License:
+
+    MIT License
+
+    Copyright (c) 2026 ytm-alice contributors
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
+Protocol reference: the DIAL and YouTube Lounge handling in `yt-cast-receiver`
+(https://github.com/patrickkfkan/yt-cast-receiver, MIT, Copyright (c) Patrick
+Kan) and the DIAL server behaviour of `peer-dial`
+(https://github.com/patrickkfkan/peer-dial, MIT, Copyright (c) Patrick Kan),
+as also noted by `ytm-alice`. Only the wire protocol behaviour (endpoints,
+query parameters, bind/long-poll framing) was reimplemented independently in
+Rust; no source files from those projects are bundled.

@@ -43,7 +43,14 @@ impl Account {
     }
 
     pub async fn state(&self, remote: &Remote) -> Result<Value, String> {
-        let auth = self.host.config().await?["auth"].clone();
+        let config = match self.host.config().await {
+            Ok(config) => config,
+            Err(error) => {
+                log::debug!("YouTube: настройки аккаунта недоступны ({error})");
+                Value::Null
+            }
+        };
+        let auth = config["auth"].clone();
         let refresh = text(&auth["refresh"]);
         let mut name = text(&auth["name"]);
         let mut handle = text(&auth["handle"]);
@@ -229,8 +236,9 @@ impl Account {
                 profile.name.clone()
             };
             let mut token = self.token.lock().await;
-            let before = self.host.config().await?["auth"].clone();
-            self.host
+            let before = self.host.config().await.unwrap_or(Value::Null)["auth"].clone();
+            if let Err(error) = self
+                .host
                 .set(
                     before,
                     json!({
@@ -241,7 +249,10 @@ impl Account {
                     }),
                     true,
                 )
-                .await?;
+                .await
+            {
+                log::debug!("YouTube: не сохранить вход ({error})");
+            }
             *token = Some((expiry(&reply), refresh, access));
             *self.profile.lock().await = Some((Instant::now(), profile));
             return Ok(());
@@ -253,10 +264,15 @@ impl Account {
         self.close();
         *token = None;
         *self.profile.lock().await = None;
-        let before = self.host.config().await?["auth"].clone();
-        self.host
+        let before = self.host.config().await.unwrap_or(Value::Null)["auth"].clone();
+        if let Err(error) = self
+            .host
             .set(before, json!({"refresh":"","name":"","handle":"","email":""}), false)
             .await
+        {
+            log::debug!("YouTube: не очистить вход в настройках ({error})");
+        }
+        Ok(())
     }
 
     pub fn close(&self) {
@@ -299,7 +315,13 @@ impl Account {
             return Ok(cookies);
         }
         let mut token = self.token.lock().await;
-        let auth = self.host.config().await?["auth"].clone();
+        let auth = match self.host.config().await {
+            Ok(config) => config["auth"].clone(),
+            Err(error) => {
+                log::debug!("YouTube: токен аккаунта недоступен ({error})");
+                return Ok(cookies);
+            }
+        };
         let refresh = text(&auth["refresh"]);
         if refresh.is_empty() {
             return Ok(cookies);
@@ -324,9 +346,13 @@ impl Account {
             let access = text(&reply["access_token"]);
             if access.is_empty() {
                 if reply["error"] == "invalid_grant" {
-                    self.host
+                    if let Err(error) = self
+                        .host
                         .set(auth, json!({"refresh":"","name":"","handle":"","email":""}), false)
-                        .await?;
+                        .await
+                    {
+                        log::debug!("YouTube: не очистить недействительный вход ({error})");
+                    }
                     *token = None;
                     *self.profile.lock().await = None;
                     return Ok(cookies);
