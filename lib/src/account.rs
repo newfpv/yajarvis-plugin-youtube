@@ -395,12 +395,20 @@ impl Account {
             .unwrap_or_default()
     }
 
+    pub fn music_cookie_headers(&self) -> HeaderMap {
+        fs::read_to_string(self.host.data.join(COOKIES))
+            .ok()
+            .and_then(|data| parse_music_cookies(&data).ok())
+            .unwrap_or_default()
+    }
+
     pub async fn set_cookies(&self, remote: &Remote, data: &str) -> Result<(), String> {
         if data.len() > 200 << 10 {
             return Err("Файл cookies.txt слишком большой".into());
         }
-        remote.check_cookies(parse_cookies(data)?).await?;
-        save(&self.host.data.join(COOKIES), data.as_bytes())
+        let normalized = normalize_cookies_input(data);
+        remote.check_cookies(parse_cookies(&normalized)?).await?;
+        save(&self.host.data.join(COOKIES), normalized.as_bytes())
     }
 
     pub fn clear_cookies(&self) -> Result<(), String> {
@@ -423,10 +431,78 @@ fn expiry(reply: &Value) -> Instant {
         )
 }
 
+/// Принимает как Netscape cookies.txt, так и обычную строку заголовка `Cookie: k=v; ...`.
+pub(crate) fn normalize_cookies_input(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.lines().any(|line| {
+        let l = line.strip_prefix("#HttpOnly_").unwrap_or(line);
+        !l.starts_with('#') && l.split('\t').count() == 7
+    }) {
+        return trimmed.to_string();
+    }
+    let header = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("cookie:") {
+        trimmed[7..].trim()
+    } else {
+        trimmed
+    };
+    let mut out = String::from("# Netscape HTTP Cookie File\n");
+    let mut count = 0usize;
+    for pair in header.split(';') {
+        let Some((name, value)) = pair.trim().split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty()
+            || value.is_empty()
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+            || !value
+                .bytes()
+                .all(|b| matches!(b, 0x21 | 0x23..=0x2b | 0x2d..=0x3a | 0x3c..=0x5b | 0x5d..=0x7e))
+        {
+            continue;
+        }
+        out.push_str(&format!(".youtube.com\tTRUE\t/\tTRUE\t0\t{name}\t{value}\n"));
+        count += 1;
+    }
+    if count == 0 {
+        trimmed.to_string()
+    } else {
+        out
+    }
+}
+
 fn parse_cookies(data: &str) -> Result<HeaderMap, String> {
-    let mut cookies = std::collections::BTreeMap::new();
+    parse_cookies_for(data, "https://www.youtube.com", "1", WEB_VERSION, false)
+}
+
+pub(crate) fn parse_music_cookies(data: &str) -> Result<HeaderMap, String> {
+    parse_cookies_for(
+        data,
+        "https://music.youtube.com",
+        "67",
+        crate::remote::WEB_REMIX_VERSION,
+        true,
+    )
+}
+
+fn parse_cookies_for(
+    data: &str,
+    origin: &'static str,
+    client_name: &'static str,
+    client_version: &'static str,
+    allow_music_domain: bool,
+) -> Result<HeaderMap, String> {
+    let normalized = normalize_cookies_input(data);
+    let mut cookies: std::collections::BTreeMap<String, (u8, String)> =
+        std::collections::BTreeMap::new();
     let timestamp = now() / 1000;
-    for line in data.lines() {
+    for line in normalized.lines() {
         let line = line.strip_prefix("#HttpOnly_").unwrap_or(line);
         if line.starts_with('#') {
             continue;
@@ -436,9 +512,12 @@ fn parse_cookies(data: &str) -> Result<HeaderMap, String> {
             continue;
         };
         let domain = domain.trim_start_matches('.');
-        if !matches!(domain, "youtube.com" | "www.youtube.com")
-            || !"/youtubei/v1/player".starts_with(path)
-        {
+        let specificity = match domain {
+            "music.youtube.com" if allow_music_domain => 2u8,
+            "youtube.com" | "www.youtube.com" => 1u8,
+            _ => continue,
+        };
+        if !"/youtubei/v1/player".starts_with(path) {
             continue;
         }
         if !expiration
@@ -458,18 +537,22 @@ fn parse_cookies(data: &str) -> Result<HeaderMap, String> {
         {
             continue;
         }
-        cookies.insert(*name, *value);
+        let should_insert = cookies
+            .get(*name)
+            .is_none_or(|(prev, _)| specificity >= *prev);
+        if should_insert {
+            cookies.insert((*name).to_string(), (specificity, (*value).to_string()));
+        }
     }
-    let sid = cookies
-        .get("SAPISID")
-        .or_else(|| cookies.get("__Secure-3PAPISID"))
+    let get = |key: &str| cookies.get(key).map(|(_, v)| v.as_str());
+    let sid = get("SAPISID")
+        .or_else(|| get("__Secure-3PAPISID"))
         .filter(|_| {
             cookies.contains_key("SID")
                 || cookies.contains_key("__Secure-1PSID")
                 || cookies.contains_key("__Secure-3PSID")
         })
         .ok_or("В cookies.txt нет действующего входа в YouTube")?;
-    let origin = "https://www.youtube.com";
     let hash = |value: &str| {
         let input = format!("{timestamp} {value} {origin}");
         let digest =
@@ -481,13 +564,13 @@ fn parse_cookies(data: &str) -> Result<HeaderMap, String> {
         ("__Secure-1PAPISID", "SAPISID1PHASH"),
         ("__Secure-3PAPISID", "SAPISID3PHASH"),
     ] {
-        if let Some(value) = cookies.get(name) {
+        if let Some(value) = get(name) {
             auth += &format!(" {prefix} {}", hash(value));
         }
     }
     let header = cookies
         .iter()
-        .map(|(k, v)| format!("{k}={v}"))
+        .map(|(k, (_, v))| format!("{k}={v}"))
         .collect::<Vec<_>>()
         .join("; ");
     let mut out = HeaderMap::new();
@@ -499,10 +582,49 @@ fn parse_cookies(data: &str) -> Result<HeaderMap, String> {
     out.insert("X-Origin", HeaderValue::from_static(origin));
     out.insert("Origin", HeaderValue::from_static(origin));
     out.insert("X-Goog-AuthUser", HeaderValue::from_static("0"));
-    out.insert("X-YouTube-Client-Name", HeaderValue::from_static("1"));
+    out.insert("X-YouTube-Client-Name", HeaderValue::from_static(client_name));
     out.insert(
         "X-YouTube-Client-Version",
-        HeaderValue::from_static(WEB_VERSION),
+        HeaderValue::from_static(client_version),
     );
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_cookies_accepts_cookie_header_and_keeps_netscape() {
+        let netscape = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tabc\n";
+        assert_eq!(normalize_cookies_input(netscape), netscape.trim());
+
+        let header = "Cookie: SID=sidval; SAPISID=sapval; __Secure-1PAPISID=p1val";
+        let normalized = normalize_cookies_input(header);
+        assert!(normalized.contains(".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tsidval"));
+        assert!(normalized.contains(".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tsapval"));
+
+        let parsed = parse_cookies(header).unwrap();
+        assert_eq!(parsed.get("Origin").unwrap(), "https://www.youtube.com");
+        assert_eq!(parsed.get("X-YouTube-Client-Name").unwrap(), "1");
+
+        let music = parse_music_cookies(header).unwrap();
+        assert_eq!(music.get("Origin").unwrap(), "https://music.youtube.com");
+        assert_eq!(music.get("X-YouTube-Client-Name").unwrap(), "67");
+        let auth = music.get(AUTHORIZATION).unwrap().to_str().unwrap();
+        assert!(auth.contains("SAPISIDHASH ") && auth.contains("SAPISID1PHASH "));
+    }
+
+    #[test]
+    fn music_cookies_prefer_music_domain_override() {
+        let data = concat!(
+            ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tsid1\n",
+            ".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\troot_val\n",
+            "music.youtube.com\tFALSE\t/\tTRUE\t0\tSAPISID\tmusic_val\n",
+        );
+        let music = parse_music_cookies(data).unwrap();
+        let cookie_hdr = music.get(COOKIE).unwrap().to_str().unwrap();
+        assert!(cookie_hdr.contains("SAPISID=music_val"));
+        assert!(!cookie_hdr.contains("SAPISID=root_val"));
+    }
 }
